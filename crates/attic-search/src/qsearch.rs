@@ -1768,12 +1768,14 @@ impl QSearch<'_> {
             uci_pv_sent = false;
 
             // The iteration's last search value, read by the early-mate break
-            // below — the reference's function-level `bestValue`.
-            let mut iter_best_value = -VALUE_INFINITE;
+            // below — the reference's function-level `bestValue`. Every exit
+            // from the MultiPV loop follows an assignment, and `multi_pv` is at
+            // least 1, so it needs no initial value.
+            let mut iter_best_value;
 
             // A full root search per PV line.
             let mut pv_idx = 0;
-            while pv_idx < multi_pv {
+            loop {
                 self.pv_idx = pv_idx;
                 // followPV tracks this line's own previous PV.
                 self.last_iteration_pv
@@ -1900,6 +1902,9 @@ impl QSearch<'_> {
                     break;
                 }
                 pv_idx += 1;
+                if pv_idx == multi_pv {
+                    break;
+                }
             } // MultiPV loop
 
             // Restore the neutral `pvIdx` for any later interior use.
@@ -3200,10 +3205,11 @@ impl QSearch<'_> {
                     let futility_value =
                         static_eval + 119 * lmr_depth + 90 * (static_eval > alpha) as i32 + 164;
                     if !in_check && lmr_depth < 12 && futility_value <= alpha {
-                        if best_value <= futility_value
-                            && !is_decisive(best_value)
-                            && !is_win(futility_value)
-                        {
+                        // Step 14 runs only when `best_value` is not a loss,
+                        // and `best_value <= futility_value` with a non-winning
+                        // `futility_value` rules out a win, so `best_value` is
+                        // never decisive here.
+                        if best_value <= futility_value && !is_win(futility_value) {
                             best_value = futility_value;
                         }
                         continue;
