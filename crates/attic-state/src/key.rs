@@ -12,9 +12,16 @@
 //! and diverges the search on the first collision that flips a quiet's
 //! ordering. The tables are reproduced bit-for-bit from `Position::init`: the
 //! same `xorshift64*` PRNG (seed `20151225`), the same `set_rand` (four draws,
-//! keep the first — `SET_HASH` for the 64-bit key config), and the same draw
-//! order (`side`, `noPawns`, `psq[pc][sq]` over `Piece() × SQ`, then
+//! keep the first shifted left by one — `SET_HASH` for the 64-bit key config),
+//! and the same draw order (`psq[pc][sq]` over `Piece() × SQ`, then
 //! `hand[c][pr]`).
+//!
+//! Bit zero of every drawn term is clear, and the side-to-move term is the
+//! constant `1`, so bit zero of `board_key` — and of `key`, since adding hand
+//! steps whose bit zero is clear never carries into it — is the side to move
+//! (`1` for White). The transposition table partitions its clusters by that
+//! bit, and the partial-key accessors on
+//! [`crate::position::Position`] fold the same bit in.
 
 use crate::color::Color;
 use crate::piece::{Piece, PieceKind};
@@ -41,15 +48,16 @@ const fn rand64(s: u64) -> (u64, u64) {
     (x, x.wrapping_mul(REF_MULT))
 }
 
-/// The reference `set_rand`: draw four words and keep the first. `SET_HASH` for
-/// the 64-bit key config discards the other three, but all four still advance
-/// the stream.
+/// The reference `set_rand`: draw four words and keep the first, shifted left
+/// by one so that bit zero stays free for the side to move. `SET_HASH` for the
+/// 64-bit key config discards the other three, but all four still advance the
+/// stream.
 const fn set_rand(s: u64) -> (u64, u64) {
     let (s, v) = rand64(s);
     let (s, _) = rand64(s);
     let (s, _) = rand64(s);
     let (s, _) = rand64(s);
-    (s, v)
+    (s, v << 1)
 }
 
 /// Map a reference `Piece` code to this port's [`piece_code`] slot, or `None`
@@ -101,27 +109,19 @@ struct Zobrist {
     /// Per-`(color, hand-kind)` step, added to `hand_key` once per held copy.
     /// Indexed by [`PieceKind::index`]; the King slot is present but unused.
     hand: [[u64; PieceKind::COUNT]; Color::COUNT],
-    /// Side-to-move term, XORed into `board_key` while White is to move.
-    side: u64,
-    /// The empty-board value of `pawn_key` (`Zobrist::noPawns`). `pawn_key`
-    /// starts here, *not* at zero, so a position with no board pawns still
-    /// carries a distinct pawn-structure key.
-    no_pawns: u64,
 }
+
+/// Side-to-move term, XORed into `board_key` while White is to move. It is
+/// exactly bit zero, the bit no other term sets.
+const SIDE: u64 = 1;
 
 const fn build() -> Zobrist {
     let mut psq = [[0u64; Square::COUNT]; PIECE_CODES];
     let mut hand = [[0u64; PieceKind::COUNT]; Color::COUNT];
 
-    // `Zobrist::zero` is set from literal zeros (`SET_HASH`, no draw), so the
-    // first two live draws are `side` then `noPawns`.
+    // `Zobrist::zero` and `Zobrist::side` are set from literals (`SET_HASH`,
+    // no draw), so the first live draw is `psq[1][0]`.
     let mut s = REF_SEED;
-    let r = set_rand(s);
-    s = r.0;
-    let side = r.1;
-    let r = set_rand(s);
-    s = r.0;
-    let no_pawns = r.1;
 
     // `pc` runs `1..=31`; every non-zero code consumes four words per square
     // even when it never lands on a board, so the stream stays aligned with the
@@ -155,20 +155,10 @@ const fn build() -> Zobrist {
         c += 1;
     }
 
-    Zobrist {
-        psq,
-        hand,
-        side,
-        no_pawns,
-    }
+    Zobrist { psq, hand }
 }
 
 static ZOBRIST: Zobrist = build();
-
-/// Compile-time copy of the `noPawns` seed, for the `const` contexts
-/// ([`crate::position::Position::empty`]) that cannot read the `static`
-/// [`ZOBRIST`].
-pub(crate) const NO_PAWNS_SEED: u64 = build().no_pawns;
 
 /// Encode a piece into its Zobrist table index (`0..PIECE_CODES`).
 const fn piece_code(piece: Piece) -> usize {
@@ -189,8 +179,14 @@ pub(crate) fn hand_step(color: Color, kind: PieceKind) -> u64 {
 }
 
 /// Side-to-move term, XORed into `board_key` while White is to move.
-pub(crate) fn side() -> u64 {
-    ZOBRIST.side
+pub(crate) const fn side() -> u64 {
+    SIDE
+}
+
+/// The side-to-move bit for `color`: the value bit zero of every key takes
+/// with `color` to move.
+pub(crate) const fn side_bit(color: Color) -> u64 {
+    color.index() as u64
 }
 
 /// Whether `piece` is a *minor piece* for the `minor_piece_key`: lance, knight,
@@ -252,8 +248,25 @@ mod tests {
                 }
             }
         }
-        assert_ne!(ZOBRIST.side, 0);
-        assert_ne!(ZOBRIST.no_pawns, 0, "noPawns must be a non-zero constant");
+    }
+
+    /// Bit zero of every drawn term is clear, which keeps it free for the side
+    /// to move under both XOR and the additive hand steps.
+    #[test]
+    fn drawn_terms_leave_bit_zero_clear() {
+        for row in ZOBRIST.psq.iter() {
+            for &term in row.iter() {
+                assert_eq!(term & 1, 0);
+            }
+        }
+        for row in ZOBRIST.hand.iter() {
+            for &step in row.iter() {
+                assert_eq!(step & 1, 0);
+            }
+        }
+        assert_eq!(side(), 1);
+        assert_eq!(side_bit(Color::Black), 0);
+        assert_eq!(side_bit(Color::White), side());
     }
 
     #[test]

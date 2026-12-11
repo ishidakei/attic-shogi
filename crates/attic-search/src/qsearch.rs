@@ -1128,8 +1128,7 @@ impl<'a> QSearch<'a> {
         // port's `Position` cannot reach the TT, so the hint is issued from this
         // seam instead — every real-search `do_move` funnels through it, a few
         // nanoseconds later but well before the child probes.
-        self.tt
-            .prefetch(post_pos.key(), post_pos.side_to_move().index() as u8);
+        self.tt.prefetch(post_pos.key());
 
         let net = self.net;
         let d = self.acc_depth;
@@ -1262,10 +1261,9 @@ impl<'a> QSearch<'a> {
         // Step 3. Transposition table lookup.
         // -----------------------------------------------------------------
         let pos_key = pos.key();
-        let side = us.index() as u8;
         // Captured once, as the reference's `ttWriter` is; every write below
         // targets this exact slot.
-        let (found, tt_data, tt_slot) = self.tt.locate(pos_key, side, |m| pos.to_move(m).is_some());
+        let (found, tt_data, tt_slot) = self.tt.locate(pos_key, |m| pos.to_move(m).is_some());
         // `if constexpr (!ReadTT) ttHit = false;`.
         let mut tt_hit = found && self.read_tt;
         // `ttData.move = ttHit ? to_move(ttData.move) : Move::none();`. The
@@ -2281,8 +2279,7 @@ impl QSearch<'_> {
                 root_pv[ply]
             } else {
                 let key = pos.key();
-                let side = pos.side_to_move().index() as u8;
-                let (found, data, _writer) = self.tt.probe(key, side, |m| pos.to_move(m).is_some());
+                let (found, data, _writer) = self.tt.probe(key, |m| pos.to_move(m).is_some());
                 if !found {
                     break;
                 }
@@ -2335,8 +2332,7 @@ impl QSearch<'_> {
         }
         let undo = pos.do_move(pv0);
         let key = pos.key();
-        let side = pos.side_to_move().index() as u8;
-        let (found, data, _writer) = self.tt.probe(key, side, |m| pos.to_move(m).is_some());
+        let (found, data, _writer) = self.tt.probe(key, |m| pos.to_move(m).is_some());
         // A hit may carry a score without a usable move; that falls back too.
         let tt_move = pos.to_move(data.move16).filter(|m| found && m.is_ok());
         if let Some(m) = tt_move {
@@ -2439,8 +2435,9 @@ impl QSearch<'_> {
         reduction_scale + (!improving as i32) * reduction_scale * 197 / 512 + 948
     }
 
-    /// `correction_value(*this, pos, ss)`: a weighted sum of the side-to-move
-    /// channel reads keyed by the position's partial keys, plus the `(ss-2)` /
+    /// `correction_value(*this, pos, ss)`: a weighted sum of the channel reads
+    /// keyed by the position's partial keys (each carrying the side to move in
+    /// bit zero), plus the `(ss-2)` /
     /// `(ss-4)` / `(ss-6)` continuation-correction reads.
     ///
     /// On fresh tables the channel reads sum to `-232740`. Where the previous
@@ -2448,25 +2445,13 @@ impl QSearch<'_> {
     /// [`to_corrected_static_eval`]'s division turns into `-1`; elsewhere it is
     /// `-232740 + 7885 * 10 + 6307 * 5`, which is eval-neutral.
     fn correction_value(&self, pos: &Position, ply: i32) -> i32 {
-        let us = pos.side_to_move();
-        let pcv = self
-            .histories
-            .shared
-            .correction_get(pos.pawn_key(), us, CorrChannel::Pawn);
-        let micv =
-            self.histories
-                .shared
-                .correction_get(pos.minor_piece_key(), us, CorrChannel::Minor);
-        let wnpcv = self.histories.shared.correction_get(
-            pos.non_pawn_key(Color::White),
-            us,
-            CorrChannel::NonPawnWhite,
-        );
-        let bnpcv = self.histories.shared.correction_get(
-            pos.non_pawn_key(Color::Black),
-            us,
-            CorrChannel::NonPawnBlack,
-        );
+        let shared = &self.histories.shared;
+        let pcv = shared.correction_get(pos.pawn_key(), CorrChannel::Pawn);
+        let micv = shared.correction_get(pos.minor_piece_key(), CorrChannel::Minor);
+        let wnpcv =
+            shared.correction_get(pos.non_pawn_key(Color::White), CorrChannel::NonPawnWhite);
+        let bnpcv =
+            shared.correction_get(pos.non_pawn_key(Color::Black), CorrChannel::NonPawnBlack);
 
         let s = Self::si(ply);
         let prev_move = self.stack[s - 1].current_move;
@@ -2642,11 +2627,9 @@ impl QSearch<'_> {
         // -----------------------------------------------------------------
         let excluded_move = self.stack[s].excluded_move;
         let pos_key = pos.key();
-        let side = us.index() as u8;
         // Captured once, as the reference's `ttWriter` is; every write in this
         // node targets this exact slot.
-        let (mut tt_hit, tt_data, tt_slot) =
-            self.tt.locate(pos_key, side, |m| pos.to_move(m).is_some());
+        let (mut tt_hit, tt_data, tt_slot) = self.tt.locate(pos_key, |m| pos.to_move(m).is_some());
         self.stack[s].tt_hit = tt_hit;
         // At the root the current PV line's move is treated as the TT move
         // whatever the probe returned, while `tt_data`'s other fields are still
@@ -2855,10 +2838,7 @@ impl QSearch<'_> {
                     {
                         let undo = pos.do_move(ttm);
                         let (_, data_next, _) =
-                            self.tt
-                                .locate(pos.key(), pos.side_to_move().index() as u8, |m| {
-                                    pos.to_move(m).is_some()
-                                });
+                            self.tt.locate(pos.key(), |m| pos.to_move(m).is_some());
                         pos.undo_move(ttm, undo);
                         if !is_valid(data_next.value)
                             || (tt_value >= beta) == (-data_next.value >= beta)
@@ -2955,8 +2935,7 @@ impl QSearch<'_> {
                 pos.do_null_move();
                 // A null move touches no accumulator, so it bypasses
                 // `push_accumulator`'s prefetch and needs its own here.
-                self.tt
-                    .prefetch(pos.key(), pos.side_to_move().index() as u8);
+                self.tt.prefetch(pos.key());
                 let null_value = -self.search(
                     pos,
                     ply + 1,
@@ -3757,16 +3736,13 @@ mod tests {
         eval: Value,
     ) {
         let key = p.key();
-        let side = p.side_to_move().index() as u8;
         let generation = table.generation();
-        let (_f, _d, w) = table.probe(key, side, |m| p.to_move(m).is_some());
+        let (_f, _d, w) = table.probe(key, |m| p.to_move(m).is_some());
         w.write(key, value, pv, bound, depth, mv, eval, generation);
     }
 
     fn probe_root(table: &mut TranspositionTable, p: &Position) -> (bool, TTData) {
-        let (f, d, _w) = table.probe(p.key(), p.side_to_move().index() as u8, |m| {
-            p.to_move(m).is_some()
-        });
+        let (f, d, _w) = table.probe(p.key(), |m| p.to_move(m).is_some());
         (f, d)
     }
 
@@ -4166,12 +4142,11 @@ mod tests {
         q.stack[QSearch::si(0) - 1].current_move = Move::none();
 
         let before = q.correction_value(&p, 0);
-        let us = p.side_to_move();
         // Gravity-update the pawn channel from its -5 init to its limit
         // (`+1024`), read live and weighted by 13806 in `correction_value`.
         q.histories
             .shared
-            .correction_update(p.pawn_key(), us, CorrChannel::Pawn, 1_000_000);
+            .correction_update(p.pawn_key(), CorrChannel::Pawn, 1_000_000);
         let after = q.correction_value(&p, 0);
         assert_eq!(
             after - before,
@@ -4201,15 +4176,11 @@ mod tests {
         let bumped = {
             let table = fresh_tt();
             let mut q = QSearch::new(&net, &table);
-            let us = p.side_to_move();
             // Saturate the pawn channel so `cv / 131072` is a nonzero shift.
             for _ in 0..64 {
-                q.histories.shared.correction_update(
-                    p.pawn_key(),
-                    us,
-                    CorrChannel::Pawn,
-                    1_000_000,
-                );
+                q.histories
+                    .shared
+                    .correction_update(p.pawn_key(), CorrChannel::Pawn, 1_000_000);
             }
             q.run(&mut p.clone(), -VALUE_INFINITE, VALUE_INFINITE, true, true)
                 .value
@@ -5434,10 +5405,10 @@ mod tests {
         let pawn_key = p.pawn_key();
         assert_eq!(q.histories.main.get(Color::Black, prev), -5);
         let pawn_before = q.histories.shared.pawn_get(pawn_key, bk, prev_sq);
-        let corr_before =
-            q.histories
-                .shared
-                .correction_get(pawn_key, Color::White, CorrChannel::Pawn);
+        let corr_before = q
+            .histories
+            .shared
+            .correction_get(pawn_key, CorrChannel::Pawn);
 
         // A small zero-window above 0 makes every king move fail low without
         // tripping razoring, which would need a far larger alpha.
@@ -5458,7 +5429,7 @@ mod tests {
         assert_eq!(
             q.histories
                 .shared
-                .correction_get(pawn_key, Color::White, CorrChannel::Pawn),
+                .correction_get(pawn_key, CorrChannel::Pawn),
             corr_before,
         );
     }

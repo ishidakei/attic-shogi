@@ -10,8 +10,8 @@
 //! entry survives.
 //!
 //! The Storage layer must not depend on the State layer, so this module speaks
-//! in primitives: a `u64` key, a `u8` side-to-move, and the best move as its
-//! low-16-bit fragment. A probe asks its caller whether a stored fragment
+//! in primitives: a `u64` key whose bit zero is the side to move, and the best
+//! move as its low-16-bit fragment. A probe asks its caller whether a stored fragment
 //! rebuilds into a move in the probed position, since a tag match whose move
 //! does not rebuild counts as a miss; widening the fragment and validating it
 //! further is the Search layer's job.
@@ -523,20 +523,21 @@ impl TranspositionTable {
         cnt / CLUSTER_SIZE as u32
     }
 
-    /// Cluster index for `key` with `side_to_move` (0 or 1) folded into bit 0
-    /// (`TranspositionTable::first_entry`).
+    /// Cluster index for `key` (`TranspositionTable::get_cluster`). Bit zero
+    /// of a position key is its side to move, and it is copied into bit zero
+    /// of the index.
     ///
     /// `mul_hi64(key, clusterCount)` lands in `0..clusterCount`; clearing bit 0
-    /// and OR-ing in the side keeps it in range, `clusterCount` being even,
-    /// while guaranteeing the two sides never share a cluster.
+    /// and OR-ing in the key's bit 0 keeps it in range, `clusterCount` being
+    /// even, while guaranteeing the two sides never share a cluster.
     #[inline]
-    fn cluster_index(&self, key: u64, side_to_move: u8) -> usize {
+    fn cluster_index(&self, key: u64) -> usize {
         let index = mul_hi64(key, self.table.len() as u64) as usize;
-        (index & !1) | (side_to_move as usize & 1)
+        (index & !1) | (key as usize & 1)
     }
 
-    /// Software-prefetch the cluster [`Self::probe`] would select for
-    /// `(key, side_to_move)`. A no-op on an unsized table and off x86-64.
+    /// Software-prefetch the cluster [`Self::probe`] would select for `key`.
+    /// A no-op on an unsized table and off x86-64.
     ///
     /// The reference issues this mid-`do_move`, the instant the post-move key
     /// is known, because its `Position` holds a TT pointer. The layering rules
@@ -544,7 +545,7 @@ impl TranspositionTable {
     /// `do_move` returns — a few nanoseconds later, and output-preserving, a
     /// prefetch having no architectural semantics.
     #[inline]
-    pub fn prefetch(&self, key: u64, side_to_move: u8) {
+    pub fn prefetch(&self, key: u64) {
         #[cfg(target_arch = "x86_64")]
         {
             // On an unsized table `cluster_index` would form an out-of-bounds
@@ -552,7 +553,7 @@ impl TranspositionTable {
             if self.table.is_empty() {
                 return;
             }
-            let ci = self.cluster_index(key, side_to_move);
+            let ci = self.cluster_index(key);
             // SAFETY: `_mm_prefetch` is a pure hardware hint — it neither reads
             // nor writes the pointed-to memory in any observable way and cannot
             // fault. `ci` is in `0..table.len()`, guaranteed by
@@ -566,11 +567,12 @@ impl TranspositionTable {
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (key, side_to_move);
+            let _ = key;
         }
     }
 
-    /// Look up `key` (`TranspositionTable::probe`).
+    /// Look up `key` (`TranspositionTable::probe`). Bit zero of `key` must be
+    /// the probed position's side to move: it selects the cluster partition.
     ///
     /// `rebuilds(move16)` tells whether a stored, non-zero move fragment
     /// rebuilds into a move in the probed position (`Position::to_move`). The
@@ -587,13 +589,8 @@ impl TranspositionTable {
     ///   entry to replace on a miss.
     ///
     /// Panics if the table has not been sized (`clusterCount == 0`).
-    pub fn probe(
-        &self,
-        key: u64,
-        side_to_move: u8,
-        rebuilds: impl Fn(u16) -> bool,
-    ) -> (bool, TTData, TTWriter<'_>) {
-        let (found, data, slot) = self.locate(key, side_to_move, rebuilds);
+    pub fn probe(&self, key: u64, rebuilds: impl Fn(u16) -> bool) -> (bool, TTData, TTWriter<'_>) {
+        let (found, data, slot) = self.locate(key, rebuilds);
         (
             found,
             data,
@@ -613,18 +610,13 @@ impl TranspositionTable {
     /// different slot.
     ///
     /// Panics if the table has not been sized (`clusterCount == 0`).
-    pub fn locate(
-        &self,
-        key: u64,
-        side_to_move: u8,
-        rebuilds: impl Fn(u16) -> bool,
-    ) -> (bool, TTData, TtSlot) {
+    pub fn locate(&self, key: u64, rebuilds: impl Fn(u16) -> bool) -> (bool, TTData, TtSlot) {
         assert!(
             !self.table.is_empty(),
             "TranspositionTable::probe called before resize"
         );
 
-        let ci = self.cluster_index(key, side_to_move);
+        let ci = self.cluster_index(key);
         let key21 = key & KEY_MASK;
         let generation = self.generation8.load(REL);
         let cluster = &self.table[ci];

@@ -2,7 +2,7 @@
   "sfen": "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
   "depth": 16,
   "bestmove": "2g2f",
-  "score": { "cp": 72 },
-  "nodes": 123691,
-  "pv": ["2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b", "5i5h", "1c1d", "3i3h", "9c9d", "7g7f", "8e8f", "8g8f", "8b8f", "3g3f", "8f7f", "2e2d", "2c2d", "2h2d"]
+  "score": { "cp": 106 },
+  "nodes": 136926,
+  "pv": ["2g2f", "4a3b", "7g7f", "8c8d", "6i7h", "8d8e", "8h7g", "3c3d", "7i6h", "4c4d", "3g3f", "3a4b", "3i4h", "7a6b", "2f2e", "4b4c", "2i3g"]
 }

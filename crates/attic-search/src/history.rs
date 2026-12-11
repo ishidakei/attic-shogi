@@ -49,8 +49,10 @@ pub const TT_MOVE_HISTORY_D: i32 = 8192;
 /// (`PAWN_HISTORY_BASE_SIZE`).
 pub const PAWN_HISTORY_BASE_SIZE: usize = 8192;
 
-/// Number of correction-history slots (`CORRHIST_BASE_SIZE`).
-pub const CORRHIST_BASE_SIZE: usize = 65536;
+/// Number of correction-history slots (`CORRHIST_BASE_SIZE`). The slot index
+/// takes bit zero of the key, the side to move, so the two sides own
+/// disjoint halves of the table.
+pub const CORRHIST_BASE_SIZE: usize = 2 * 65536;
 
 /// The reference `StatsEntry::operator<<` gravity update: clamp `bonus` to
 /// `[-d, d]`, then `entry += clamped − entry·|clamped|/d` in integer
@@ -319,7 +321,7 @@ impl LowPlyHistory {
 }
 
 /// The four correction channels of a `CorrectionBundle`. Each
-/// unified-correction slot holds one `i16` per channel, per side to move.
+/// unified-correction slot holds one `i16` per channel.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CorrChannel {
     /// By color and pawn structure (`pawn_key`-keyed slot).
@@ -359,9 +361,8 @@ fn apply_gravity_atomic(cell: &AtomicI16, bonus: i32, d: i32) {
     cell.store(updated as i16, Ordering::Relaxed);
 }
 
-/// Number of `i16` channels a correction slot holds: one [`CorrChannel`] per
-/// side to move.
-const CORR_SLOT_LEN: usize = Color::COUNT * CorrChannel::COUNT;
+/// Number of `i16` channels a correction slot holds.
+const CORR_SLOT_LEN: usize = CorrChannel::COUNT;
 /// Number of `i16` entries a pawn-history slot holds (`[pc][to]`).
 const PAWN_SLOT_LEN: usize = PIECE_TO_PLANE_LEN;
 
@@ -376,7 +377,7 @@ const PAWN_SLOT_LEN: usize = PIECE_TO_PLANE_LEN;
 pub struct SharedHistories {
     /// The node's thread count, the slot multiplier of both tables.
     thread_count: usize,
-    /// Correction table, flat over `[slot][color][channel]`.
+    /// Correction table, flat over `[slot][channel]`.
     correction: Box<[AtomicI16], LargePageAlloc>,
     /// `correctionHistory.get_size() - 1` — the correction slot mask.
     corr_mask: usize,
@@ -451,34 +452,37 @@ impl SharedHistories {
         }
     }
 
-    /// Flat index of the `channel` entry for side-to-move `color` in the slot
-    /// keyed by `key`: `slot = key & corr_mask`, then `[color][channel]`.
-    fn corr_index(&self, key: u64, color: Color, channel: CorrChannel) -> usize {
+    /// Flat index of the `channel` entry in the slot keyed by `key`:
+    /// `slot = key & corr_mask`, then `[channel]`. The partial keys carry the
+    /// side to move in bit zero, which the mask keeps.
+    fn corr_index(&self, key: u64, channel: CorrChannel) -> usize {
         let slot = (key as usize) & self.corr_mask;
-        (slot * Color::COUNT + color.index()) * CorrChannel::COUNT + channel.index()
+        slot * CorrChannel::COUNT + channel.index()
     }
 
-    /// The `channel` correction value for side-to-move `color` in the slot keyed
-    /// by `key`.
-    pub fn correction_get(&self, key: u64, color: Color, channel: CorrChannel) -> i32 {
-        self.correction[self.corr_index(key, color, channel)].load(Ordering::Relaxed) as i32
+    /// The `channel` correction value in the slot keyed by `key`.
+    pub fn correction_get(&self, key: u64, channel: CorrChannel) -> i32 {
+        self.correction[self.corr_index(key, channel)].load(Ordering::Relaxed) as i32
     }
 
-    /// Gravity-update the `channel` entry for side-to-move `color` in the slot
-    /// keyed by `key`.
-    pub fn correction_update(&self, key: u64, color: Color, channel: CorrChannel, bonus: i32) {
+    /// Gravity-update the `channel` entry in the slot keyed by `key`.
+    pub fn correction_update(&self, key: u64, channel: CorrChannel, bonus: i32) {
         apply_gravity_atomic(
-            &self.correction[self.corr_index(key, color, channel)],
+            &self.correction[self.corr_index(key, channel)],
             bonus,
             CORRECTION_HISTORY_D,
         );
     }
 
-    /// Flat index of the `[pc][to]` entry in the plane keyed by `pawn_key`:
-    /// `plane = pawn_key & pawn_mask`, then `[pc][to]`.
+    /// The plane keyed by `pawn_key`: `(pawn_key >> 1) & pawn_mask`. The shift
+    /// drops bit zero, the side to move, so both sides share a plane.
+    fn pawn_plane_index(&self, pawn_key: u64) -> usize {
+        ((pawn_key >> 1) as usize) & self.pawn_mask
+    }
+
+    /// Flat index of the `[pc][to]` entry in the plane keyed by `pawn_key`.
     fn pawn_index(&self, pawn_key: u64, pc: Piece, to: Square) -> usize {
-        let plane = (pawn_key as usize) & self.pawn_mask;
-        plane * PAWN_SLOT_LEN + piece_to_offset(pc, to)
+        self.pawn_plane_index(pawn_key) * PAWN_SLOT_LEN + piece_to_offset(pc, to)
     }
 
     /// The pawn-structure bonus for piece `pc` moving to `to` in the plane keyed
@@ -489,7 +493,7 @@ impl SharedHistories {
 
     /// The `[pc][to]` plane keyed by `pawn_key` (`pawn_entry(pos)`).
     pub fn pawn_plane(&self, pawn_key: u64) -> PieceToPlane<'_> {
-        let plane = (pawn_key as usize) & self.pawn_mask;
+        let plane = self.pawn_plane_index(pawn_key);
         PieceToPlane(&self.pawn.as_chunks::<PAWN_SLOT_LEN>().0[plane])
     }
 
@@ -707,21 +711,38 @@ mod shared_tests {
         let last_plane = ContinuationHistory::plane_index(true, true, bp(), to());
         assert_eq!(sh.continuation().get_at(0, bp(), to()), -586);
         assert_eq!(sh.continuation().get_at(last_plane, bp(), to()), -586);
-        for &color in &[Color::Black, Color::White] {
-            for &ch in &CHANNELS {
-                assert_eq!(sh.correction_get(0, color, ch), -5);
-                assert_eq!(sh.correction_get(0xFFFF, color, ch), -5);
-            }
+        for &ch in &CHANNELS {
+            assert_eq!(sh.correction_get(0, ch), -5);
+            assert_eq!(sh.correction_get(0x1FFFF, ch), -5);
         }
     }
 
-    /// Two pawn keys equal mod the base size but differing above it must alias
-    /// at one thread and separate at two.
+    /// Bit zero of a key is the side to move: it selects a distinct correction
+    /// slot, and is dropped from the pawn-history plane index.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn side_bit_splits_correction_and_not_pawn_history() {
+        let sh = SharedHistories::new(1);
+        let black = 0x2468u64;
+        let white = black | 1;
+
+        let before = sh.correction_get(white, CorrChannel::Pawn);
+        sh.correction_update(black, CorrChannel::Pawn, 1_000_000);
+        assert_ne!(sh.correction_get(black, CorrChannel::Pawn), before);
+        assert_eq!(sh.correction_get(white, CorrChannel::Pawn), before);
+
+        let before = sh.pawn_get(white, bp(), to());
+        sh.pawn_update(black, bp(), to(), 1_000_000);
+        assert_ne!(sh.pawn_get(white, bp(), to()), before);
+    }
+
+    /// Two pawn keys whose plane indices (`key >> 1`) are equal mod the base
+    /// size but differ above it must alias at one thread and separate at two.
     #[test]
     #[cfg_attr(miri, ignore)]
     fn pawn_mask_widens_with_thread_count() {
         let key_a = 0u64;
-        let key_b = PAWN_HISTORY_BASE_SIZE as u64; // 8192: equal mod 8192, differ mod 16384
+        let key_b = (PAWN_HISTORY_BASE_SIZE as u64) << 1; // plane 8192: equal mod 8192, differ mod 16384
 
         let one = SharedHistories::new(1);
         let b_before = one.pawn_get(key_b, bp(), to());
@@ -729,7 +750,7 @@ mod shared_tests {
         assert_ne!(
             one.pawn_get(key_b, bp(), to()),
             b_before,
-            "thread_count 1: keys 0 and 8192 must share one plane"
+            "thread_count 1: planes 0 and 8192 must coincide"
         );
 
         let two = SharedHistories::new(2);
@@ -743,7 +764,7 @@ mod shared_tests {
         assert_eq!(
             two.pawn_get(key_b, bp(), to()),
             b_before,
-            "thread_count 2: keys 0 and 8192 must be in distinct planes"
+            "thread_count 2: planes 0 and 8192 must be distinct"
         );
     }
 
@@ -752,28 +773,25 @@ mod shared_tests {
     #[cfg_attr(miri, ignore)]
     fn correction_mask_widens_with_thread_count() {
         let key_a = 0u64;
-        let key_b = CORRHIST_BASE_SIZE as u64; // 65536
+        let key_b = CORRHIST_BASE_SIZE as u64; // 131072
 
         let one = SharedHistories::new(1);
-        let b_before = one.correction_get(key_b, Color::Black, CorrChannel::Pawn);
-        one.correction_update(key_a, Color::Black, CorrChannel::Pawn, 1_000_000);
+        let b_before = one.correction_get(key_b, CorrChannel::Pawn);
+        one.correction_update(key_a, CorrChannel::Pawn, 1_000_000);
         assert_ne!(
-            one.correction_get(key_b, Color::Black, CorrChannel::Pawn),
+            one.correction_get(key_b, CorrChannel::Pawn),
             b_before,
-            "thread_count 1: correction keys 0 and 65536 share a slot"
+            "thread_count 1: correction keys 0 and 131072 share a slot"
         );
 
         let two = SharedHistories::new(2);
-        let b_before = two.correction_get(key_b, Color::Black, CorrChannel::Pawn);
-        two.correction_update(key_a, Color::Black, CorrChannel::Pawn, 1_000_000);
-        assert_ne!(
-            two.correction_get(key_a, Color::Black, CorrChannel::Pawn),
-            b_before
-        );
+        let b_before = two.correction_get(key_b, CorrChannel::Pawn);
+        two.correction_update(key_a, CorrChannel::Pawn, 1_000_000);
+        assert_ne!(two.correction_get(key_a, CorrChannel::Pawn), b_before);
         assert_eq!(
-            two.correction_get(key_b, Color::Black, CorrChannel::Pawn),
+            two.correction_get(key_b, CorrChannel::Pawn),
             b_before,
-            "thread_count 2: correction keys 0 and 65536 are in distinct slots"
+            "thread_count 2: correction keys 0 and 131072 are in distinct slots"
         );
     }
 
@@ -813,7 +831,7 @@ mod shared_tests {
                 for i in 0..20_000 {
                     let bonus = if (i + t) % 2 == 0 { 5000 } else { -5000 };
                     sh.pawn_update(key, bp(), to(), bonus);
-                    sh.correction_update(key, Color::White, CorrChannel::Minor, bonus);
+                    sh.correction_update(key, CorrChannel::Minor, bonus);
                     sh.continuation().update_at(7, bp(), to(), bonus);
                 }
             })
@@ -823,7 +841,7 @@ mod shared_tests {
         }
         let pv = sh.pawn_get(key, bp(), to());
         assert!(pv.abs() <= PAWN_HISTORY_D, "pawn value {pv} exceeds D");
-        let cv = sh.correction_get(key, Color::White, CorrChannel::Minor);
+        let cv = sh.correction_get(key, CorrChannel::Minor);
         assert!(
             cv.abs() <= CORRECTION_HISTORY_D,
             "correction value {cv} exceeds D"

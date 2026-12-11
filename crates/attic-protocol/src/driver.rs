@@ -3220,7 +3220,7 @@ mod tests {
         const K: u64 = 0x0123_4567_89ab_cdef;
         let mark = |d: &UsiDriver<&'static [u8], Vec<u8>>| {
             let generation = d.tt.generation();
-            let (_, _, w) = d.tt.probe(K, 0, |_| true);
+            let (_, _, w) = d.tt.probe(K, |_| true);
             w.write(
                 K,
                 5,
@@ -3232,7 +3232,7 @@ mod tests {
                 generation,
             );
         };
-        let marked = |d: &UsiDriver<&'static [u8], Vec<u8>>| d.tt.probe(K, 0, |_| true).0;
+        let marked = |d: &UsiDriver<&'static [u8], Vec<u8>>| d.tt.probe(K, |_| true).0;
 
         mark(&d);
         assert!(!d.apply_resource_options());

@@ -7,19 +7,28 @@
 //! ```text
 //! cluster_index_pre_side = mul_hi64(key, 32768) = key >> 49
 //! in_cluster_tag         = key & 0x1fffff
+//! side_to_move           = key & 1
 //! ```
 //!
-//! Those ranges are disjoint, so [`key`] can set each independently. The
-//! side-to-move is OR-ed into cluster-index bit 0, so fixing `hi` **and**
-//! `side` keeps a family of keys in one cluster while the fragment varies.
+//! Those ranges are disjoint apart from bit 0, which is both the side to move
+//! and the low tag bit; [`key`] sets the cluster and a fragment above bit 0,
+//! and [`on_side`] sets bit 0. Bit 0 of the key is copied into cluster-index
+//! bit 0, so fixing `hi` **and** the side keeps a family of keys in one
+//! cluster while the fragment varies.
 
 use attic_storage::{Bound, DEPTH_NONE, TTData, TranspositionTable};
 
 /// Build a key that lands in cluster `hi` (before the side fold) with
-/// in-cluster tag `frag`. Requires `hi < 2¹⁵`.
+/// in-cluster tag `frag << 1` and Black to move. Requires `hi < 2¹⁵`.
 fn key(hi: u64, frag: u16) -> u64 {
     assert!(hi < (1 << 15));
-    (hi << 49) | frag as u64
+    (hi << 49) | (frag as u64) << 1
+}
+
+/// `k` with `side` (0 or 1) to move, in bit 0.
+fn on_side(k: u64, side: u8) -> u64 {
+    assert_eq!(k & 1, 0, "the key already carries a side");
+    k | side as u64
 }
 
 /// A probe's move check that accepts every stored move.
@@ -42,7 +51,8 @@ fn store(
     eval: i32,
 ) {
     let generation = tt.generation();
-    let (_, _, w) = tt.probe(k, side, any);
+    let k = on_side(k, side);
+    let (_, _, w) = tt.probe(k, any);
     w.write(k, value, pv, bound, depth, mv, eval, generation);
 }
 
@@ -55,7 +65,7 @@ fn store_probe_round_trip_every_field() {
     let k = key(100, 0x1234);
     let side = 0;
 
-    let (found, data, w) = tt.probe(k, side, any);
+    let (found, data, w) = tt.probe(on_side(k, side), any);
     assert!(!found);
     assert_eq!(data, miss_sentinel());
     w.write(
@@ -69,7 +79,7 @@ fn store_probe_round_trip_every_field() {
         tt_generation_zero(),
     );
 
-    let (found, data, _) = tt.probe(k, side, any);
+    let (found, data, _) = tt.probe(on_side(k, side), any);
     assert!(found);
     assert_eq!(data.value, -321);
     assert_eq!(data.eval, -654);
@@ -94,7 +104,7 @@ fn every_bound_and_pv_combination_round_trips() {
             let frag = 0x100 + (i as u16) * 2 + pv as u16;
             let k = key(7, frag);
             store(&mut tt, k, side, 10 + i as i32, pv, bound, 5, frag, -10);
-            let (found, data, _) = tt.probe(k, side, any);
+            let (found, data, _) = tt.probe(on_side(k, side), any);
             assert!(found, "bound={bound:?} pv={pv} should be found");
             assert_eq!(data.bound, bound);
             assert_eq!(data.is_pv, pv);
@@ -123,15 +133,15 @@ fn miss_on_wrong_key() {
         100,
     );
 
-    let (found, data, _) = tt.probe(key(42, 0xBEE0), side, any);
+    let (found, data, _) = tt.probe(on_side(key(42, 0xBEE0), side), any);
     assert!(!found);
     assert_eq!(data, miss_sentinel());
 
-    let (found, _, _) = tt.probe(key(99, 0xBEEF), side, any);
+    let (found, _, _) = tt.probe(on_side(key(99, 0xBEEF), side), any);
     assert!(!found);
 
     // The opposite side lands in a different cluster.
-    let (found, _, _) = tt.probe(stored, 1, any);
+    let (found, _, _) = tt.probe(on_side(stored, 1), any);
     assert!(!found);
 }
 
@@ -155,20 +165,26 @@ fn replacement_evicts_lowest_priority_entry() {
     store(&mut tt, key(hi, 2), side, 0, false, Bound::Lower, 5, 2, 0);
     store(&mut tt, key(hi, 3), side, 0, false, Bound::Lower, 20, 3, 0);
 
-    assert!(tt.probe(key(hi, 1), side, any).0);
-    assert!(tt.probe(key(hi, 2), side, any).0);
-    assert!(tt.probe(key(hi, 3), side, any).0);
+    assert!(tt.probe(on_side(key(hi, 1), side), any).0);
+    assert!(tt.probe(on_side(key(hi, 2), side), any).0);
+    assert!(tt.probe(on_side(key(hi, 3), side), any).0);
 
     store(&mut tt, key(hi, 4), side, 0, false, Bound::Lower, 1, 4, 0);
 
     assert!(
-        !tt.probe(key(hi, 2), side, any).0,
+        !tt.probe(on_side(key(hi, 2), side), any).0,
         "frag 2 should have been evicted"
     );
-    assert!(tt.probe(key(hi, 1), side, any).0, "frag 1 should survive");
-    assert!(tt.probe(key(hi, 3), side, any).0, "frag 3 should survive");
     assert!(
-        tt.probe(key(hi, 4), side, any).0,
+        tt.probe(on_side(key(hi, 1), side), any).0,
+        "frag 1 should survive"
+    );
+    assert!(
+        tt.probe(on_side(key(hi, 3), side), any).0,
+        "frag 3 should survive"
+    );
+    assert!(
+        tt.probe(on_side(key(hi, 4), side), any).0,
         "frag 4 should now be present"
     );
 }
@@ -201,21 +217,21 @@ fn generation_aging_lowers_replacement_priority() {
     store(&mut tt, key(hi, 2), side, 0, false, Bound::Lower, 3, 2, 0);
     store(&mut tt, key(hi, 3), side, 0, false, Bound::Lower, 8, 3, 0);
 
-    assert!(tt.probe(key(hi, 1), side, any).0);
-    assert!(tt.probe(key(hi, 2), side, any).0);
-    assert!(tt.probe(key(hi, 3), side, any).0);
+    assert!(tt.probe(on_side(key(hi, 1), side), any).0);
+    assert!(tt.probe(on_side(key(hi, 2), side), any).0);
+    assert!(tt.probe(on_side(key(hi, 3), side), any).0);
 
     store(&mut tt, key(hi, 4), side, 0, false, Bound::Lower, 1, 4, 3);
     assert!(
-        !tt.probe(key(hi, 1), side, any).0,
+        !tt.probe(on_side(key(hi, 1), side), any).0,
         "aged deep entry P should be evicted"
     );
     assert!(
-        tt.probe(key(hi, 2), side, any).0,
+        tt.probe(on_side(key(hi, 2), side), any).0,
         "fresh shallow entry Q should survive"
     );
     assert!(
-        tt.probe(key(hi, 3), side, any).0,
+        tt.probe(on_side(key(hi, 3), side), any).0,
         "fresh entry R should survive"
     );
 }
@@ -233,7 +249,7 @@ fn save_preserves_move_when_new_move_absent() {
     store(&mut tt, k, side, 1, false, Bound::Lower, 10, 0x0777, 1);
     store(&mut tt, k, side, 2, false, Bound::Lower, 12, 0, 2);
 
-    let (found, data, _) = tt.probe(k, side, any);
+    let (found, data, _) = tt.probe(on_side(k, side), any);
     assert!(found);
     assert_eq!(
         data.move16, 0x0777,
@@ -255,10 +271,10 @@ fn tags_are_the_low_21_key_bits() {
     store(&mut tt, k, side, 9, false, Bound::Lower, 6, 0, 9);
 
     // Bits 16..21 are part of the tag.
-    assert!(!tt.probe(k | 1 << 16, side, any).0);
-    assert!(!tt.probe(k | 1 << 20, side, any).0);
+    assert!(!tt.probe(on_side(k | 1 << 16, side), any).0);
+    assert!(!tt.probe(on_side(k | 1 << 20, side), any).0);
     // Bits 21..49 are neither tag nor cluster index: such a key collides.
-    let (found, data, _) = tt.probe(k | 1 << 21, side, any);
+    let (found, data, _) = tt.probe(on_side(k | 1 << 21, side), any);
     assert!(found, "a key differing only above the tag reads the entry");
     assert_eq!(data.value, 9);
 }
@@ -276,7 +292,7 @@ fn tag_match_whose_move_does_not_rebuild_is_a_miss() {
     // Entry 0: the tag matches, its move does not rebuild.
     store(&mut tt, k, side, 11, false, Bound::Lower, 10, 0x0111, 0);
 
-    let (found, data, w) = tt.probe(k, side, not_0111);
+    let (found, data, w) = tt.probe(on_side(k, side), not_0111);
     assert!(!found);
     assert_eq!(data, miss_sentinel());
     // The miss's writer targets the replacement slot, so a second entry with
@@ -284,15 +300,15 @@ fn tag_match_whose_move_does_not_rebuild_is_a_miss() {
     w.write(k, 22, false, Bound::Lower, 4, 0x0222, 0, generation);
 
     // The later entry is taken when the first one's move does not rebuild…
-    let (found, data, _) = tt.probe(k, side, not_0111);
+    let (found, data, _) = tt.probe(on_side(k, side), not_0111);
     assert!(found);
     assert_eq!((data.value, data.move16), (22, 0x0222));
     // …and the lowest one is taken when it does.
-    let (found, data, _) = tt.probe(k, side, any);
+    let (found, data, _) = tt.probe(on_side(k, side), any);
     assert!(found);
     assert_eq!((data.value, data.move16), (11, 0x0111));
     // No entry rebuilds: a miss.
-    assert!(!tt.probe(k, side, |_| false).0);
+    assert!(!tt.probe(on_side(k, side), |_| false).0);
 }
 
 #[test]
@@ -304,7 +320,7 @@ fn tag_match_without_a_move_is_a_hit_whatever_the_check() {
     let k = key(600, 0x99);
 
     store(&mut tt, k, side, 5, false, Bound::Upper, 3, 0, 5);
-    let (found, data, _) = tt.probe(k, side, |_| false);
+    let (found, data, _) = tt.probe(on_side(k, side), |_| false);
     assert!(found);
     assert_eq!(data.value, 5);
 }
@@ -318,7 +334,7 @@ fn depth_after_refused_write(depth: i32, bound: Bound, value: i32) -> i32 {
     let k = key(700, 0x31);
     store(&mut tt, k, 0, value, false, bound, depth, 0x0123, 0);
     store(&mut tt, k, 0, 0, false, Bound::Lower, 0, 0, 0);
-    let (found, data, _) = tt.probe(k, 0, any);
+    let (found, data, _) = tt.probe(on_side(k, 0), any);
     assert!(found);
     assert_eq!(data.value, value, "a refused write keeps the value");
     assert_eq!(data.move16, 0x0123, "a refused write keeps the move");
@@ -352,26 +368,26 @@ fn penalize_lowers_the_stored_depth_and_floors_at_unoccupied() {
     let k = key(710, 0x77);
     store(&mut tt, k, 1, 120, false, Bound::Upper, 10, 0x0456, -3);
 
-    let (_, _, w) = tt.probe(k, 1, any);
+    let (_, _, w) = tt.probe(on_side(k, 1), any);
     w.penalize(1);
-    let (found, data, slot) = tt.locate(k, 1, any);
+    let (found, data, slot) = tt.locate(on_side(k, 1), any);
     assert!(found);
     assert_eq!(data.depth, 9);
     assert_eq!(data.value, 120, "only the depth changes");
     assert_eq!(data.move16, 0x0456);
 
     tt.penalize_at(slot, 2);
-    assert_eq!(tt.probe(k, 1, any).1.depth, 7);
+    assert_eq!(tt.probe(on_side(k, 1), any).1.depth, 7);
 
     // `DEPTH_NONE + 1` is the shallowest occupied depth; a larger penalty
     // leaves the entry unoccupied rather than wrapping.
     let k = key(711, 0x78);
     store(&mut tt, k, 1, 0, false, Bound::Lower, DEPTH_NONE + 1, 0, 0);
-    let (found, data, w) = tt.probe(k, 1, any);
+    let (found, data, w) = tt.probe(on_side(k, 1), any);
     assert!(found);
     assert_eq!(data.depth, DEPTH_NONE + 1);
     w.penalize(3);
-    let (found, data, _) = tt.probe(k, 1, any);
+    let (found, data, _) = tt.probe(on_side(k, 1), any);
     assert!(!found);
     assert_eq!(data.depth, DEPTH_NONE);
 }
@@ -389,17 +405,17 @@ fn resize_sizes_by_formula_and_clears() {
 
     let k = key(1, 0x1);
     store(&mut tt, k, 0, 5, false, Bound::Exact, 9, 0x1, 5);
-    assert!(tt.probe(k, 0, any).0);
+    assert!(tt.probe(on_side(k, 0), any).0);
 
     tt.resize(2);
     assert_eq!(tt.cluster_count(), 2 * 32_768);
     assert!(
-        !tt.probe(k, 0, any).0,
+        !tt.probe(on_side(k, 0), any).0,
         "resize to a new size clears the table"
     );
 
     store(&mut tt, k, 0, 7, false, Bound::Exact, 9, 0x1, 7);
-    assert_eq!(tt.probe(k, 0, any).1.value, 7);
+    assert_eq!(tt.probe(on_side(k, 0), any).1.value, 7);
 }
 
 #[test]
@@ -420,7 +436,7 @@ fn resize_to_same_size_is_a_no_op() {
         before,
         "same-size resize leaves the table intact"
     );
-    assert!(tt.probe(k, 0, any).0);
+    assert!(tt.probe(on_side(k, 0), any).0);
 }
 
 #[test]
@@ -430,12 +446,12 @@ fn reallocate_to_same_size_clears() {
     tt.resize(1);
     let k = key(5, 0x9);
     store(&mut tt, k, 0, 5, false, Bound::Exact, 9, 0x9, 5);
-    assert!(tt.probe(k, 0, any).0);
+    assert!(tt.probe(on_side(k, 0), any).0);
 
     tt.reallocate(1);
     assert_eq!(tt.cluster_count(), 32_768);
     assert!(
-        !tt.probe(k, 0, any).0,
+        !tt.probe(on_side(k, 0), any).0,
         "a forced reallocation starts from an empty table"
     );
 }
@@ -448,11 +464,11 @@ fn clear_zeroes_entries_and_generation() {
     tt.new_search();
     let k = key(11, 0x22);
     store(&mut tt, k, 0, 5, false, Bound::Exact, 9, 0x22, 5);
-    assert!(tt.probe(k, 0, any).0);
+    assert!(tt.probe(on_side(k, 0), any).0);
 
     tt.clear();
     assert_eq!(tt.generation(), 0, "clear resets generation");
-    assert!(!tt.probe(k, 0, any).0, "clear empties every entry");
+    assert!(!tt.probe(on_side(k, 0), any).0, "clear empties every entry");
 }
 
 /// Fill `tt` (sized at 1 MiB) so that every cluster holds entries and the
@@ -608,7 +624,7 @@ fn fresh_resize_reads_back_all_misses() {
             // A nonzero fragment cannot match the zeroed entries' `key == 0`,
             // so this takes the true miss path.
             let k = key(hi & 0x7fff, (hi as u16).wrapping_mul(7) | 1);
-            let (found, data, _) = tt.probe(k, side, any);
+            let (found, data, _) = tt.probe(on_side(k, side), any);
             assert!(!found, "fresh table entry occupied at hi={hi}");
             assert_eq!(data, miss_sentinel());
         }
@@ -631,9 +647,12 @@ fn resize_grow_shrink_same_cycles_preserve_semantics() {
             assert_eq!(tt.checksum(), prev_sum, "same-size resize must be a no-op");
         } else {
             assert_eq!(tt.backing_ptr_addr() % EXPECTED_TT_ALIGN, 0);
-            assert!(!tt.probe(k, 0, any).0, "grow/shrink clears the table");
+            assert!(
+                !tt.probe(on_side(k, 0), any).0,
+                "grow/shrink clears the table"
+            );
             store(&mut tt, k, 0, 42, false, Bound::Exact, 9, 0xabcd, 42);
-            assert_eq!(tt.probe(k, 0, any).1.value, 42);
+            assert_eq!(tt.probe(on_side(k, 0), any).1.value, 42);
         }
     }
 }
@@ -649,7 +668,7 @@ fn many_resizes_do_not_leak_or_corrupt() {
         tt.resize(mb);
         let k = key(i & 0x7fff, i as u16);
         store(&mut tt, k, 0, 3, false, Bound::Exact, 5, i as u16, 3);
-        assert!(tt.probe(k, 0, any).0);
+        assert!(tt.probe(on_side(k, 0), any).0);
     }
 }
 

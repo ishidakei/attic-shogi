@@ -53,9 +53,9 @@ impl Prng {
     }
 
     /// The reference `set_rand` (`SET_HASH` at): draw four words, keep the
-    /// first.
+    /// first with bit zero cleared by a left shift.
     fn set_rand(&mut self) -> u64 {
-        let r1 = self.rand64();
+        let r1 = self.rand64() << 1;
         let _r2 = self.rand64();
         let _r3 = self.rand64();
         let _r4 = self.rand64();
@@ -67,7 +67,6 @@ impl Prng {
 /// not the port's.
 struct RefTables {
     side: u64,
-    no_pawns: u64,
     /// `psq[pc][sq]` — `pc` is the reference `Piece` code `0..=31` (`0` unused),
     /// `sq` the reference `SQ` index `0..=80`.
     psq: [[u64; Square::COUNT]; 32],
@@ -125,10 +124,9 @@ fn ref_piece_type_to_kind(pt: usize) -> Option<PieceKind> {
 fn derive_reference_tables() -> RefTables {
     let mut rng = Prng::new(SEED);
 
-    // `Zobrist::zero` is literal zeros and draws nothing, so `side` and
-    // `noPawns` are the first two live draws.
-    let side = rng.set_rand();
-    let no_pawns = rng.set_rand();
+    // `Zobrist::zero` and `Zobrist::side` are literals and draw nothing; the
+    // side term is bit zero alone.
+    let side = 1;
 
     // Every code `1..=31` draws once per square, even the never-realised gap and
     // meta codes, which is what keeps the stream aligned.
@@ -147,12 +145,7 @@ fn derive_reference_tables() -> RefTables {
         }
     }
 
-    RefTables {
-        side,
-        no_pawns,
-        psq,
-        hand,
-    }
+    RefTables { side, psq, hand }
 }
 
 /// Read the port's `psq` value, returning `0` for the never-realised promoted
@@ -178,13 +171,6 @@ fn tables_match_independent_reference_derivation() {
         "side key mismatch: port {:#018x} vs reference {:#018x}",
         crate::key::side(),
         refs.side
-    );
-    assert_eq!(
-        crate::key::NO_PAWNS_SEED,
-        refs.no_pawns,
-        "noPawns seed mismatch: port {:#018x} vs reference {:#018x}",
-        crate::key::NO_PAWNS_SEED,
-        refs.no_pawns
     );
 
     for (pc, ref_row) in refs.psq.iter().enumerate().skip(1) {
@@ -389,13 +375,12 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// Canonical byte serialisation of every table the port exposes, in a fixed
-/// order — `side`, `noPawns`, `psq` in port piece-code order, then `hand` in
+/// order — `side`, `psq` in port piece-code order, then `hand` in
 /// `(color, kind)` order — with every `u64` little-endian. Changing this order
 /// changes [`GOLDEN_TABLES_SHA256`].
 fn serialize_port_tables() -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&crate::key::side().to_le_bytes());
-    bytes.extend_from_slice(&crate::key::NO_PAWNS_SEED.to_le_bytes());
 
     // This nesting matches the port's `piece_code` index arithmetic, so the psq
     // table is walked in ascending port code order.
@@ -423,7 +408,7 @@ fn serialize_port_tables() -> Vec<u8> {
 /// tables changes this digest; do **not** edit the constant to make the test
 /// pass, investigate the table change instead.
 const GOLDEN_TABLES_SHA256: &str =
-    "5f5c5937aadc1b12c824824d2d595fa2fd893b956c4bfb54aa1bcd02a53502a0";
+    "56351791c5655a6e24b1a6374af7ca471bfba2f02015ca44ef3f3fe9d86e6d94";
 
 #[test]
 #[cfg_attr(miri, ignore)]

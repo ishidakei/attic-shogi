@@ -4,6 +4,6 @@
   "depth": 2,
   "bestmove": "3c3d",
   "score": { "cp": -105 },
-  "nodes": 1621,
+  "nodes": 1622,
   "pv": ["3c3d", "2g2f"]
 }

@@ -124,13 +124,14 @@ pub struct Position {
     /// re-snapshotted.
     root: Option<StateInfo>,
     /// Zobrist board hash: XOR of per-`(piece, square)` terms plus the
-    /// side-to-move term. See [`crate::key`] for the scheme.
+    /// side-to-move term, which is bit zero. See [`crate::key`] for the scheme.
     board_key: u64,
     /// Zobrist hand hash: sum of per-`(color, kind)` steps, one per held copy.
     hand_key: u64,
     /// Partial position key over **board pawns only** — a promoted pawn is not
-    /// a pawn here, and pieces in hand never contribute. Seeded with the
-    /// non-zero `noPawns` value (`StateInfo::pawnKey`).
+    /// a pawn here, and pieces in hand never contribute. Empty value zero
+    /// (`StateInfo::pawnKey`). The stored partial keys leave out the side to
+    /// move; their accessors fold it into bit zero.
     pawn_key: u64,
     /// Partial position key over board **minor pieces** (see
     /// [`crate::key::is_minor_piece`]). Empty value zero
@@ -170,7 +171,7 @@ impl Eq for Position {}
 impl Position {
     pub const fn empty() -> Self {
         // Black is the side whose Zobrist term is not XORed in, so an empty
-        // board with Black to move hashes to zero on both halves.
+        // board with Black to move hashes to zero on every key.
         Self {
             board: Board::empty(),
             hands: [Hand::empty(), Hand::empty()],
@@ -180,7 +181,7 @@ impl Position {
             root: None,
             board_key: 0,
             hand_key: 0,
-            pawn_key: crate::key::NO_PAWNS_SEED,
+            pawn_key: 0,
             minor_piece_key: 0,
             non_pawn_key: [0; Color::COUNT],
             check_info: crate::search_movegen::CheckInfo::EMPTY,
@@ -285,19 +286,20 @@ impl Position {
         self.hand_key
     }
 
-    /// Partial key over board pawns only.
+    /// Partial key over board pawns only, with the side to move in bit zero.
     pub const fn pawn_key(&self) -> u64 {
-        self.pawn_key
+        self.pawn_key ^ crate::key::side_bit(self.side_to_move)
     }
 
-    /// Partial key over board minor pieces.
+    /// Partial key over board minor pieces, with the side to move in bit zero.
     pub const fn minor_piece_key(&self) -> u64 {
-        self.minor_piece_key
+        self.minor_piece_key ^ crate::key::side_bit(self.side_to_move)
     }
 
-    /// Partial key over `color`'s board non-pawn pieces, king included.
+    /// Partial key over `color`'s board non-pawn pieces, king included, with
+    /// the side to move in bit zero.
     pub const fn non_pawn_key(&self, color: Color) -> u64 {
-        self.non_pawn_key[color.index()]
+        self.non_pawn_key[color.index()] ^ crate::key::side_bit(self.side_to_move)
     }
 
     /// XOR `piece`'s `psq` term into the partial keys it belongs to
@@ -1326,22 +1328,36 @@ mod tests {
         );
 
         let (pawn_key, minor_piece_key, non_pawn_key) = p.recomputed_partial_keys();
-        assert_eq!(p.pawn_key(), pawn_key, "{ctx}: pawn_key diverged");
+        assert_eq!(p.pawn_key, pawn_key, "{ctx}: pawn_key diverged");
         assert_eq!(
-            p.minor_piece_key(),
-            minor_piece_key,
+            p.minor_piece_key, minor_piece_key,
             "{ctx}: minor_piece_key diverged",
         );
+        assert_eq!(p.non_pawn_key, non_pawn_key, "{ctx}: non_pawn_key diverged",);
+
+        assert_side_bit(p, ctx);
+    }
+
+    /// Bit zero of the full key and of every partial key equals the side to
+    /// move (`1` for White).
+    fn assert_side_bit(p: &Position, ctx: &str) {
+        let side = p.side_to_move().index() as u64;
+        assert_eq!(p.key() & 1, side, "{ctx}: key bit zero");
+        assert_eq!(p.board_key() & 1, side, "{ctx}: board_key bit zero");
+        assert_eq!(p.hand_key() & 1, 0, "{ctx}: hand_key bit zero");
+        assert_eq!(p.pawn_key() & 1, side, "{ctx}: pawn_key bit zero");
         assert_eq!(
-            p.non_pawn_key(Color::Black),
-            non_pawn_key[Color::Black.index()],
-            "{ctx}: non_pawn_key(Black) diverged",
+            p.minor_piece_key() & 1,
+            side,
+            "{ctx}: minor_piece_key bit zero"
         );
-        assert_eq!(
-            p.non_pawn_key(Color::White),
-            non_pawn_key[Color::White.index()],
-            "{ctx}: non_pawn_key(White) diverged",
-        );
+        for color in [Color::Black, Color::White] {
+            assert_eq!(
+                p.non_pawn_key(color) & 1,
+                side,
+                "{ctx}: non_pawn_key({color:?}) bit zero"
+            );
+        }
     }
 
     #[test]
@@ -1383,6 +1399,59 @@ mod tests {
                 assert_key_consistent(&pos, &format!("fixture {fi} after undo"));
             }
         }
+    }
+
+    /// A game's worth of plies from the start position: after every
+    /// `do_move`, every `undo_move` and every null move (and its undo), the
+    /// incrementally maintained keys equal a from-scratch recomputation and
+    /// bit zero of each key is the side to move.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn side_bit_and_keys_hold_over_a_game_with_null_moves() {
+        const GAME_PLIES: usize = 160;
+
+        let mut pos = Position::startpos();
+        let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B);
+        let mut stack: Vec<(Move, Undo)> = Vec::new();
+        let mut legal: Vec<Move> = Vec::new();
+        assert_key_consistent(&pos, "root");
+
+        for ply in 0..GAME_PLIES {
+            if !pos.in_check() {
+                let key = pos.key();
+                pos.do_null_move();
+                assert_key_consistent(&pos, &format!("ply {ply} after null"));
+                assert_eq!(
+                    pos.key(),
+                    key ^ 1,
+                    "ply {ply}: null move flips only bit zero"
+                );
+                pos.undo_null_move();
+                assert_key_consistent(&pos, &format!("ply {ply} after null undo"));
+                assert_eq!(pos.key(), key, "ply {ply}: null undo restores the key");
+            }
+
+            legal.clear();
+            pos.generate_legal_all(&mut legal);
+            if legal.is_empty() {
+                break;
+            }
+            let m = legal[rng.pick(legal.len())];
+            let u = pos.do_move(m);
+            assert_key_consistent(&pos, &format!("ply {ply} after do"));
+            stack.push((m, u));
+        }
+        assert!(
+            stack.len() >= 40,
+            "the game ended after {} plies",
+            stack.len()
+        );
+
+        while let Some((m, u)) = stack.pop() {
+            pos.undo_move(m, u);
+            assert_key_consistent(&pos, &format!("undo to ply {}", stack.len()));
+        }
+        assert_eq!(pos.key(), Position::startpos().key());
     }
 
     #[test]
@@ -1480,50 +1549,48 @@ mod tests {
 
     #[test]
     fn pawn_key_empty_when_no_board_pawns() {
-        // A pawnless board hashes `pawn_key` to the `noPawns` seed whatever
-        // else stands on it.
+        // A pawnless board hashes `pawn_key` to the side-to-move bit alone,
+        // whatever else stands on it.
         let p = parse_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1").unwrap();
-        assert_eq!(p.pawn_key(), crate::key::NO_PAWNS_SEED);
+        assert_eq!(p.pawn_key(), 0);
+        let w = parse_sfen("4k4/9/9/9/9/9/9/9/4K4 w - 1").unwrap();
+        assert_eq!(w.pawn_key(), 1);
         let q = parse_sfen("4k4/9/9/9/4P4/9/9/9/4K4 b - 1").unwrap();
-        assert_ne!(q.pawn_key(), crate::key::NO_PAWNS_SEED);
+        assert_ne!(q.pawn_key(), 0);
     }
 
     #[test]
     fn promoting_pawn_leaves_pawn_key_and_enters_minor_and_nonpawn() {
         // Promoting moves the pawn out of `pawn_key` and into both
-        // `minor_piece_key` and Black's `non_pawn_key`.
+        // `minor_piece_key` and Black's `non_pawn_key`. The stored keys are
+        // compared, so that the side-to-move bit cannot mask a missed update.
         let mut p = parse_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b - 1").unwrap();
         let pawn = Piece::new(PieceKind::Pawn, Color::Black);
         let from = Square::new(4, 2).unwrap();
         let to = Square::new(4, 1).unwrap();
-        let minor_before = p.minor_piece_key();
-        let nonpawn_before = p.non_pawn_key(Color::Black);
-        assert_ne!(p.pawn_key(), crate::key::NO_PAWNS_SEED, "pawn present");
+        let minor_before = p.minor_piece_key;
+        let nonpawn_before = p.non_pawn_key[Color::Black.index()];
+        assert_ne!(p.pawn_key, 0, "pawn present");
 
         let m = Move::make_promote(from, to, pawn);
         let undo = p.do_move(m);
         assert_key_consistent(&p, "after promoting pawn push");
-        assert_eq!(
-            p.pawn_key(),
-            crate::key::NO_PAWNS_SEED,
-            "promoted pawn must leave pawn_key",
-        );
+        assert_eq!(p.pawn_key, 0, "promoted pawn must leave pawn_key",);
         assert_ne!(
-            p.minor_piece_key(),
-            minor_before,
+            p.minor_piece_key, minor_before,
             "promoted pawn (a minor piece) must enter minor_piece_key",
         );
         assert_ne!(
-            p.non_pawn_key(Color::Black),
+            p.non_pawn_key[Color::Black.index()],
             nonpawn_before,
             "promoted pawn must enter Black's non_pawn_key",
         );
 
         p.undo_move(m, undo);
         assert_key_consistent(&p, "after undo of promoting pawn push");
-        assert_ne!(p.pawn_key(), crate::key::NO_PAWNS_SEED, "pawn restored");
-        assert_eq!(p.minor_piece_key(), minor_before);
-        assert_eq!(p.non_pawn_key(Color::Black), nonpawn_before);
+        assert_ne!(p.pawn_key, 0, "pawn restored");
+        assert_eq!(p.minor_piece_key, minor_before);
+        assert_eq!(p.non_pawn_key[Color::Black.index()], nonpawn_before);
     }
 
     #[test]
@@ -1531,19 +1598,15 @@ mod tests {
         // The copy that left the hand contributed to no partial key, so a drop
         // is a plain entry into `pawn_key`.
         let mut p = parse_sfen("4k4/9/9/9/9/9/9/9/4K4 b P 1").unwrap();
-        assert_eq!(p.pawn_key(), crate::key::NO_PAWNS_SEED, "no board pawn yet");
+        assert_eq!(p.pawn_key, 0, "no board pawn yet");
         let to = Square::new(4, 4).unwrap();
         let m = Move::make_drop(PieceKind::Pawn, Color::Black, to);
         let undo = p.do_move(m);
         assert_key_consistent(&p, "after pawn drop");
-        assert_ne!(
-            p.pawn_key(),
-            crate::key::NO_PAWNS_SEED,
-            "dropped pawn must enter pawn_key",
-        );
+        assert_ne!(p.pawn_key, 0, "dropped pawn must enter pawn_key",);
         p.undo_move(m, undo);
         assert_key_consistent(&p, "after undo pawn drop");
-        assert_eq!(p.pawn_key(), crate::key::NO_PAWNS_SEED);
+        assert_eq!(p.pawn_key, 0);
     }
 
     #[test]
