@@ -304,105 +304,11 @@ fn lane_eq(a: [u64; 2], b: [u64; 2]) -> bool {
     }
 }
 
-/// Byte-reverse the 128-bit value. SAFETY: as [`lane_testz`]; the shuffle mask
-/// reverses all 16 bytes.
-#[cfg(target_arch = "x86_64")]
-fn lane_byte_reverse(a: [u64; 2]) -> [u64; 2] {
-    use core::arch::x86_64::{__m128i, _mm_set_epi8, _mm_shuffle_epi8};
-    unsafe {
-        let va: __m128i = core::mem::transmute(a);
-        let shuffle = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        core::mem::transmute(_mm_shuffle_epi8(va, shuffle))
-    }
-}
-
-/// SSE unpack: returns `(hi_out, lo_out)` where
-/// `hi_out = unpackhi(lo_in, hi_in)`, `lo_out = unpacklo(lo_in, hi_in)`.
-/// SAFETY: as [`lane_testz`].
-#[cfg(target_arch = "x86_64")]
-fn lane_unpack(hi_in: [u64; 2], lo_in: [u64; 2]) -> ([u64; 2], [u64; 2]) {
-    use core::arch::x86_64::{__m128i, _mm_unpackhi_epi64, _mm_unpacklo_epi64};
-    unsafe {
-        let vh: __m128i = core::mem::transmute(hi_in);
-        let vl: __m128i = core::mem::transmute(lo_in);
-        let hi_out: [u64; 2] = core::mem::transmute(_mm_unpackhi_epi64(vl, vh));
-        let lo_out: [u64; 2] = core::mem::transmute(_mm_unpacklo_epi64(vl, vh));
-        (hi_out, lo_out)
-    }
-}
-
-/// SSE 128-bit decrement of the whole register (`Bitboard::decrement`). SAFETY:
-/// as [`lane_testz`].
-#[cfg(all(test, target_arch = "x86_64"))]
-fn lane_decrement(a: [u64; 2]) -> [u64; 2] {
-    use core::arch::x86_64::{
-        __m128i, _mm_add_epi64, _mm_alignr_epi8, _mm_cmpeq_epi64, _mm_set1_epi64x,
-        _mm_setzero_si128,
-    };
-    unsafe {
-        let m: __m128i = core::mem::transmute(a);
-        let t2 = _mm_cmpeq_epi64(m, _mm_setzero_si128());
-        let t2 = _mm_alignr_epi8(t2, _mm_set1_epi64x(-1i64), 8);
-        core::mem::transmute(_mm_add_epi64(m, t2))
-    }
-}
-
-/// SSE pairwise 128-bit decrement: each lane index `i` decrements the 128-bit
-/// pair `[lo_in[i], hi_in[i]]`. Returns `(hi_out, lo_out)`. SAFETY: as
-/// [`lane_testz`].
-#[cfg(target_arch = "x86_64")]
-fn lane_pair_decrement(hi_in: [u64; 2], lo_in: [u64; 2]) -> ([u64; 2], [u64; 2]) {
-    use core::arch::x86_64::{
-        __m128i, _mm_add_epi64, _mm_cmpeq_epi64, _mm_set1_epi64x, _mm_setzero_si128,
-    };
-    unsafe {
-        let vh: __m128i = core::mem::transmute(hi_in);
-        let vl: __m128i = core::mem::transmute(lo_in);
-        let hi_out: [u64; 2] =
-            core::mem::transmute(_mm_add_epi64(vh, _mm_cmpeq_epi64(vl, _mm_setzero_si128())));
-        let lo_out: [u64; 2] = core::mem::transmute(_mm_add_epi64(vl, _mm_set1_epi64x(-1i64)));
-        (hi_out, lo_out)
-    }
-}
-
 // Scalar fallbacks for the non-x86_64 path.
 
 #[cfg(not(target_arch = "x86_64"))]
 fn lane_eq(a: [u64; 2], b: [u64; 2]) -> bool {
     a[0] == b[0] && a[1] == b[1]
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn lane_byte_reverse(a: [u64; 2]) -> [u64; 2] {
-    [a[1].swap_bytes(), a[0].swap_bytes()]
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn lane_unpack(hi_in: [u64; 2], lo_in: [u64; 2]) -> ([u64; 2], [u64; 2]) {
-    ([lo_in[1], hi_in[1]], [lo_in[0], hi_in[0]])
-}
-
-#[cfg(all(test, not(target_arch = "x86_64")))]
-fn lane_decrement(a: [u64; 2]) -> [u64; 2] {
-    [
-        a[0].wrapping_sub(1),
-        if a[0] == 0 {
-            a[1].wrapping_sub(1)
-        } else {
-            a[1]
-        },
-    ]
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn lane_pair_decrement(hi_in: [u64; 2], lo_in: [u64; 2]) -> ([u64; 2], [u64; 2]) {
-    (
-        [
-            hi_in[0].wrapping_sub((lo_in[0] == 0) as u64),
-            hi_in[1].wrapping_sub((lo_in[1] == 0) as u64),
-        ],
-        [lo_in[0].wrapping_sub(1), lo_in[1].wrapping_sub(1)],
-    )
 }
 
 impl PartialEq for Bitboard {
@@ -958,19 +864,28 @@ pub fn promotion_zone(color: Color) -> Bitboard {
     PROMO_ZONES[color.index()]
 }
 
-// Occupancy-limited slider attack queries — lane-native Qugiy (2021). Each cuts
-// every ray at (and including) the first occupied square, branchlessly, in two
-// shapes:
+// Occupancy-limited slider attack queries. Each cuts every ray at (and
+// including) the first occupied square, branchlessly, in two shapes:
 //
 // * **File rays (lance, rook file)** never straddle the `part()` split, so they
 //   are computed inside one lane with plain `u64` borrow arithmetic.
-// * **Rank / diagonal rays** cross the lane boundary, so they use the
-//   `byte_reverse` + `unpack` + 128-bit `decrement` scheme: reversing the byte
-//   order makes the decreasing direction's nearest blocker the lowest bit,
-//   subtracting 1 propagates the borrow up to it, xor isolates the changed
-//   bits, and a second reverse undoes the first. Masks for rays running toward
-//   *decreasing* square index are baked already byte-reversed, as
-//   `Bitboards::init` does.
+// * **Rank / diagonal rays** cross the lane boundary, so each is treated as one
+//   128-bit word `[p[0], p[1]]`: subtracting 1 propagates the borrow up to the
+//   nearest blocker, xor isolates the changed bits, and the ray mask keeps the
+//   squares on the ray. The borrow is done per 64-bit word, and the high word's
+//   result is kept only when the low word holds no blocker, which is what a
+//   full 128-bit decrement gives inside the mask. A ray running toward
+//   *decreasing* square index gets the byte-reversed occupancy and a mask baked
+//   already byte-reversed, so that its nearest blocker is also its lowest bit;
+//   reversing the result undoes it.
+//
+// The bishop attack and the rook's rank attack each have two implementations,
+// chosen at build time from the target features the build enables: an AVX-512
+// kernel when it enables AVX-512 F, BW, DQ and VL, and one portable `u64`
+// kernel for every other build. Test builds compile the portable kernel as
+// well, so that an AVX-512 host checks both. Under miri the portable kernel is
+// the one used, miri having no implementation of the AVX-512 ternary-logic
+// instruction.
 
 /// `part(sq)`: which lane a square belongs to.
 const fn part(idx: usize) -> usize {
@@ -982,31 +897,26 @@ const fn msb64(x: u64) -> u32 {
     63 - x.leading_zeros()
 }
 
-// `const` scalar twins of the lane byte-reverse / unpack, for the compile-time
-// mask tables; SSE intrinsics are not `const`-callable.
-
+/// Byte-reverse a 128-bit word held as `[low, high]`.
 const fn cbyte_reverse(p: [u64; 2]) -> [u64; 2] {
     [p[1].swap_bytes(), p[0].swap_bytes()]
 }
 
-const fn cunpack(hi_in: [u64; 2], lo_in: [u64; 2]) -> ([u64; 2], [u64; 2]) {
-    ([lo_in[1], hi_in[1]], [lo_in[0], hi_in[0]])
-}
-
-/// `QUGIY_ROOK_MASK[sq][0]` = the rank ray toward file 0 packed as the `lo`
-/// unpack lane; `[sq][1]` = the byte-reversed ray toward file 8 as the `hi`
-/// lane.
+/// `QUGIY_ROOK_MASK[sq][0]` holds the low words and `[sq][1]` the high words
+/// of the two rank rays as 128-bit words: 64-bit lane 0 is the ray toward file
+/// 8 (increasing index), lane 1 the byte-reversed ray toward file 0.
 const fn build_qugiy_rook_mask() -> [[Bitboard; 2]; N] {
     let mut t = [[Bitboard::EMPTY; 2]; N];
     let mut s = 0;
     while s < N {
-        // Dir 2 runs toward file 8 (increasing index), dir 3 toward file 0.
-        let left = Bitboard::from_contiguous(RAY_BITS[2][s]).p;
-        let right = Bitboard::from_contiguous(RAY_BITS[3][s]).p;
-        let right_rev = cbyte_reverse(right);
-        let (hi, lo) = cunpack(right_rev, left);
-        t[s][0] = Bitboard { p: lo };
-        t[s][1] = Bitboard { p: hi };
+        let up = Bitboard::from_contiguous(RAY_BITS[2][s]).p;
+        let down_rev = cbyte_reverse(Bitboard::from_contiguous(RAY_BITS[3][s]).p);
+        t[s][0] = Bitboard {
+            p: [up[0], down_rev[0]],
+        };
+        t[s][1] = Bitboard {
+            p: [up[1], down_rev[1]],
+        };
         s += 1;
     }
     t
@@ -1014,260 +924,46 @@ const fn build_qugiy_rook_mask() -> [[Bitboard; 2]; N] {
 
 static QUGIY_ROOK_MASK: [[Bitboard; 2]; N] = build_qugiy_rook_mask();
 
-/// The four bishop diagonals in [`DIRECTIONS`] order, and whether each runs
-/// toward *decreasing* square index — those get a byte-reversed mask and the
-/// byte-reversed occupancy. The reference calls the increasing pair LU/LD and
-/// the decreasing pair RU/RD (`bishopEffect`).
-const BISHOP_DIAG_DIRS: [usize; 4] = [4, 5, 6, 7];
-const BISHOP_DIAG_REV: [bool; 4] = [false, true, false, true];
-
-/// Two [`Bitboard`]s packed into one 256-bit value (`Bitboard256`): the low
-/// pair `p[0..2]` and the high pair `p[2..4]`. On the AVX2 build every op below
-/// is one `__m256i` instruction; elsewhere the identical scalar `u64[4]` form
-/// runs.
+/// The four bishop rays of one square, in the lane order the AVX-512 kernel
+/// computes them in: the first [`BISHOP_RAY_FORWARD`] run toward increasing
+/// square index, the rest toward decreasing index and are stored
+/// byte-reversed. 64 bytes, one cache line.
 #[derive(Clone, Copy)]
-#[repr(C, align(32))]
-struct Bitboard256 {
-    p: [u64; 4],
+#[repr(C, align(64))]
+struct BishopMasks {
+    ray: [Bitboard; 4],
 }
 
-impl Bitboard256 {
-    /// Low pair = `b1`, high pair = `b2` (the scalar form).
-    const fn from_pair(b1: Bitboard, b2: Bitboard) -> Bitboard256 {
-        Bitboard256 {
-            p: [b1.p[0], b1.p[1], b2.p[0], b2.p[1]],
-        }
-    }
-}
+const _: () = assert!(core::mem::size_of::<BishopMasks>() == 64);
 
-/// Broadcast one [`Bitboard`]'s lanes into both halves.
-///
-/// SAFETY: gated on `target_feature = "avx2"` (statically enabled by the
-/// release `target-cpu=native`); the `transmute`s only bit-cast between
-/// `[u64; N]` and the equally-sized `__m128i` / `__m256i`.
-#[cfg(target_feature = "avx2")]
-fn bb256_broadcast(a: [u64; 2]) -> [u64; 4] {
-    use core::arch::x86_64::{__m128i, __m256i, _mm256_broadcastsi128_si256};
-    unsafe {
-        let va: __m128i = core::mem::transmute(a);
-        core::mem::transmute::<__m256i, [u64; 4]>(_mm256_broadcastsi128_si256(va))
-    }
-}
+/// The [`DIRECTIONS`] index of each [`BishopMasks`] ray.
+const BISHOP_RAY_DIRS: [usize; 4] = [4, 6, 5, 7];
+const BISHOP_RAY_FORWARD: usize = 2;
 
-/// Bitboard256 `AND`. SAFETY: as [`bb256_broadcast`].
-#[cfg(target_feature = "avx2")]
-fn bb256_and(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    use core::arch::x86_64::{__m256i, _mm256_and_si256};
-    unsafe {
-        let va: __m256i = core::mem::transmute(a);
-        let vb: __m256i = core::mem::transmute(b);
-        core::mem::transmute(_mm256_and_si256(va, vb))
-    }
-}
-
-/// Bitboard256 `OR`. SAFETY: as [`bb256_broadcast`].
-#[cfg(target_feature = "avx2")]
-fn bb256_or(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    use core::arch::x86_64::{__m256i, _mm256_or_si256};
-    unsafe {
-        let va: __m256i = core::mem::transmute(a);
-        let vb: __m256i = core::mem::transmute(b);
-        core::mem::transmute(_mm256_or_si256(va, vb))
-    }
-}
-
-/// Bitboard256 `XOR`. SAFETY: as [`bb256_broadcast`].
-#[cfg(target_feature = "avx2")]
-fn bb256_xor(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    use core::arch::x86_64::{__m256i, _mm256_xor_si256};
-    unsafe {
-        let va: __m256i = core::mem::transmute(a);
-        let vb: __m256i = core::mem::transmute(b);
-        core::mem::transmute(_mm256_xor_si256(va, vb))
-    }
-}
-
-/// Byte-reverse each 128-bit half. SAFETY: as [`bb256_broadcast`]; the shuffle
-/// mask reverses all 16 bytes within a half.
-#[cfg(target_feature = "avx2")]
-fn bb256_byte_reverse(a: [u64; 4]) -> [u64; 4] {
-    use core::arch::x86_64::{__m256i, _mm256_set_epi8, _mm256_shuffle_epi8};
-    unsafe {
-        let va: __m256i = core::mem::transmute(a);
-        let shuffle = _mm256_set_epi8(
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
-            11, 12, 13, 14, 15,
-        );
-        core::mem::transmute(_mm256_shuffle_epi8(va, shuffle))
-    }
-}
-
-/// Bitboard256 `unpack`: returns `(hi_out, lo_out)` with
-/// `hi_out = unpackhi_epi64(lo_in, hi_in)`,
-/// `lo_out = unpacklo_epi64(lo_in, hi_in)` per 128-bit lane. SAFETY: as
-/// [`bb256_broadcast`].
-#[cfg(target_feature = "avx2")]
-fn bb256_unpack(hi_in: [u64; 4], lo_in: [u64; 4]) -> ([u64; 4], [u64; 4]) {
-    use core::arch::x86_64::{__m256i, _mm256_unpackhi_epi64, _mm256_unpacklo_epi64};
-    unsafe {
-        let vh: __m256i = core::mem::transmute(hi_in);
-        let vl: __m256i = core::mem::transmute(lo_in);
-        let hi_out: [u64; 4] = core::mem::transmute(_mm256_unpackhi_epi64(vl, vh));
-        let lo_out: [u64; 4] = core::mem::transmute(_mm256_unpacklo_epi64(vl, vh));
-        (hi_out, lo_out)
-    }
-}
-
-/// Bitboard256 pairwise 128-bit decrement: each lane index `i` decrements the
-/// 128-bit pair `[lo_in[i], hi_in[i]]`. Returns `(hi_out, lo_out)`. SAFETY: as
-/// [`bb256_broadcast`].
-#[cfg(target_feature = "avx2")]
-fn bb256_pair_decrement(hi_in: [u64; 4], lo_in: [u64; 4]) -> ([u64; 4], [u64; 4]) {
-    use core::arch::x86_64::{
-        __m256i, _mm256_add_epi64, _mm256_cmpeq_epi64, _mm256_set1_epi64x, _mm256_setzero_si256,
-    };
-    unsafe {
-        let vh: __m256i = core::mem::transmute(hi_in);
-        let vl: __m256i = core::mem::transmute(lo_in);
-        let hi_out: [u64; 4] = core::mem::transmute(_mm256_add_epi64(
-            vh,
-            _mm256_cmpeq_epi64(vl, _mm256_setzero_si256()),
-        ));
-        let lo_out: [u64; 4] =
-            core::mem::transmute(_mm256_add_epi64(vl, _mm256_set1_epi64x(-1i64)));
-        (hi_out, lo_out)
-    }
-}
-
-/// Merge the two halves into one [`Bitboard`] by OR. SAFETY: as
-/// [`bb256_broadcast`].
-#[cfg(target_feature = "avx2")]
-fn bb256_merge(a: [u64; 4]) -> [u64; 2] {
-    use core::arch::x86_64::{
-        __m128i, __m256i, _mm_or_si128, _mm256_castsi256_si128, _mm256_extracti128_si256,
-    };
-    unsafe {
-        let va: __m256i = core::mem::transmute(a);
-        let lo: __m128i = _mm256_castsi256_si128(va);
-        let hi: __m128i = _mm256_extracti128_si256::<1>(va);
-        core::mem::transmute(_mm_or_si128(lo, hi))
-    }
-}
-
-// Scalar `u64[4]` twins — the reference's no-AVX2 path. They *are* the
-// `bb256_*` ops on a non-AVX2 build; test builds compile them too, so that an
-// AVX2 host still exercises them against the same oracles.
-
-#[cfg(any(test, not(target_feature = "avx2")))]
-fn bb256_broadcast_scalar(a: [u64; 2]) -> [u64; 4] {
-    [a[0], a[1], a[0], a[1]]
-}
-
-#[cfg(any(test, not(target_feature = "avx2")))]
-fn bb256_and_scalar(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
-}
-
-#[cfg(any(test, not(target_feature = "avx2")))]
-fn bb256_or_scalar(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
-}
-
-#[cfg(any(test, not(target_feature = "avx2")))]
-fn bb256_xor_scalar(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
-}
-
-#[cfg(any(test, not(target_feature = "avx2")))]
-fn bb256_byte_reverse_scalar(a: [u64; 4]) -> [u64; 4] {
-    [
-        a[1].swap_bytes(),
-        a[0].swap_bytes(),
-        a[3].swap_bytes(),
-        a[2].swap_bytes(),
-    ]
-}
-
-#[cfg(any(test, not(target_feature = "avx2")))]
-fn bb256_unpack_scalar(hi_in: [u64; 4], lo_in: [u64; 4]) -> ([u64; 4], [u64; 4]) {
-    (
-        [lo_in[1], hi_in[1], lo_in[3], hi_in[3]],
-        [lo_in[0], hi_in[0], lo_in[2], hi_in[2]],
-    )
-}
-
-#[cfg(any(test, not(target_feature = "avx2")))]
-fn bb256_pair_decrement_scalar(hi_in: [u64; 4], lo_in: [u64; 4]) -> ([u64; 4], [u64; 4]) {
-    let mut hi_out = [0u64; 4];
-    let mut lo_out = [0u64; 4];
-    let mut i = 0;
-    while i < 4 {
-        hi_out[i] = hi_in[i].wrapping_sub((lo_in[i] == 0) as u64);
-        lo_out[i] = lo_in[i].wrapping_sub(1);
-        i += 1;
-    }
-    (hi_out, lo_out)
-}
-
-#[cfg(any(test, not(target_feature = "avx2")))]
-fn bb256_merge_scalar(a: [u64; 4]) -> [u64; 2] {
-    [a[0] | a[2], a[1] | a[3]]
-}
-
-// On the non-AVX2 build the scalar twins *are* the ops (identical semantics).
-#[cfg(not(target_feature = "avx2"))]
-use bb256_and_scalar as bb256_and;
-#[cfg(not(target_feature = "avx2"))]
-use bb256_broadcast_scalar as bb256_broadcast;
-#[cfg(not(target_feature = "avx2"))]
-use bb256_byte_reverse_scalar as bb256_byte_reverse;
-#[cfg(not(target_feature = "avx2"))]
-use bb256_merge_scalar as bb256_merge;
-#[cfg(not(target_feature = "avx2"))]
-use bb256_or_scalar as bb256_or;
-#[cfg(not(target_feature = "avx2"))]
-use bb256_pair_decrement_scalar as bb256_pair_decrement;
-#[cfg(not(target_feature = "avx2"))]
-use bb256_unpack_scalar as bb256_unpack;
-#[cfg(not(target_feature = "avx2"))]
-use bb256_xor_scalar as bb256_xor;
-
-/// `QUGIY_BISHOP_MASK[sq][i]` = the four diagonal step effects packed as the
-/// `Bitboard256` pair `[LU, RU, LD, RD]` in 64-bit lane `i`, with the
-/// decreasing-index diagonals RU/RD stored byte-reversed.
-const fn build_qugiy_bishop_mask() -> [[Bitboard256; 2]; N] {
-    let mut t = [[Bitboard256 { p: [0; 4] }; 2]; N];
+const fn build_bishop_masks() -> [BishopMasks; N] {
+    let mut t = [BishopMasks {
+        ray: [Bitboard::EMPTY; 4],
+    }; N];
     let mut s = 0;
     while s < N {
-        let mut diag = [[0u64; 2]; 4];
-        let mut d = 0;
-        while d < 4 {
-            let step = Bitboard::from_contiguous(RAY_BITS[BISHOP_DIAG_DIRS[d]][s]).p;
-            diag[d] = if BISHOP_DIAG_REV[d] {
-                cbyte_reverse(step)
-            } else {
-                step
+        let mut k = 0;
+        while k < 4 {
+            let ray = Bitboard::from_contiguous(RAY_BITS[BISHOP_RAY_DIRS[k]][s]).p;
+            t[s].ray[k] = Bitboard {
+                p: if k < BISHOP_RAY_FORWARD {
+                    ray
+                } else {
+                    cbyte_reverse(ray)
+                },
             };
-            d += 1;
-        }
-        let mut i = 0;
-        while i < 2 {
-            t[s][i] = Bitboard256::from_pair(
-                Bitboard {
-                    p: [diag[0][i], diag[1][i]],
-                },
-                Bitboard {
-                    p: [diag[2][i], diag[3][i]],
-                },
-            );
-            i += 1;
+            k += 1;
         }
         s += 1;
     }
     t
 }
 
-static QUGIY_BISHOP_MASK: [[Bitboard256; 2]; N] = build_qugiy_bishop_mask();
+static BISHOP_MASKS: [BishopMasks; N] = build_bishop_masks();
 
 /// The increasing-index (White) file ray cut at the first blocker, per lane.
 fn file_up(occ_lane: u64, mask: u64) -> u64 {
@@ -1310,48 +1006,233 @@ fn rook_file(s: usize, occ: Bitboard) -> Bitboard {
     Bitboard { p: out }
 }
 
-/// The rook's horizontal (rank) effect — crosses the lane boundary, so it uses
-/// the `byte_reverse` scheme.
-fn rook_rank(s: usize, occ: Bitboard) -> Bitboard {
-    let mask_lo = QUGIY_ROOK_MASK[s][0].p;
-    let mask_hi = QUGIY_ROOK_MASK[s][1].p;
+/// One ray of the 128-bit word `occ` under `mask`, cut at its lowest blocker.
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512dq",
+        target_feature = "avx512vl",
+        not(miri)
+    ))
+))]
+const fn ray_prefix(occ: [u64; 2], mask: [u64; 2]) -> [u64; 2] {
+    let low = occ[0] & mask[0];
+    let high = occ[1] & mask[1];
+    let high_live = 0u64.wrapping_sub((low == 0) as u64);
+    [
+        (low ^ low.wrapping_sub(1)) & mask[0],
+        (high ^ high.wrapping_sub(1)) & mask[1] & high_live,
+    ]
+}
 
-    let rocc = lane_byte_reverse(occ.p);
-    let (hi, lo) = lane_unpack(rocc, occ.p);
-    let hi = lane_and(hi, mask_hi);
-    let lo = lane_and(lo, mask_lo);
-
-    let (t1, t0) = lane_pair_decrement(hi, lo);
-    let t1 = lane_and(lane_xor(t1, hi), mask_hi);
-    let t0 = lane_and(lane_xor(t0, lo), mask_lo);
-
-    let (hi2, lo2) = lane_unpack(t1, t0);
+/// The rook's rank effect, portable form.
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512dq",
+        target_feature = "avx512vl",
+        not(miri)
+    ))
+))]
+fn rook_rank_portable(s: usize, occ: Bitboard) -> Bitboard {
+    let lo = QUGIY_ROOK_MASK[s][0].p;
+    let hi = QUGIY_ROOK_MASK[s][1].p;
+    let up = ray_prefix(occ.p, [lo[0], hi[0]]);
+    let down = cbyte_reverse(ray_prefix(cbyte_reverse(occ.p), [lo[1], hi[1]]));
     Bitboard {
-        p: lane_or(lane_byte_reverse(hi2), lo2),
+        p: [up[0] | down[0], up[1] | down[1]],
     }
 }
 
-/// Squares a bishop on `sq` attacks under occupancy `occ` — all four diagonals
-/// in one `Bitboard256` two-board pass (`bishopEffect`).
+/// The bishop attack, portable form.
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512dq",
+        target_feature = "avx512vl",
+        not(miri)
+    ))
+))]
+fn bishop_attacks_portable(s: usize, occ: Bitboard) -> Bitboard {
+    let m = &BISHOP_MASKS[s].ray;
+    let rocc = cbyte_reverse(occ.p);
+    let f0 = ray_prefix(occ.p, m[0].p);
+    let f1 = ray_prefix(occ.p, m[1].p);
+    let b0 = ray_prefix(rocc, m[2].p);
+    let b1 = ray_prefix(rocc, m[3].p);
+    let back = cbyte_reverse([b0[0] | b1[0], b0[1] | b1[1]]);
+    Bitboard {
+        p: [f0[0] | f1[0] | back[0], f0[1] | f1[1] | back[1]],
+    }
+}
+
+/// The rook's rank effect, AVX-512 form: one 128-bit register holds the low
+/// words of both rays, another their high words.
+///
+/// SAFETY: compiled only when the build enables AVX-512 F, BW, DQ and VL, so
+/// every intrinsic here is available; the `transmute`s only bit-cast between
+/// `[u64; 2]` and the equally-sized `__m128i`.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512dq",
+    target_feature = "avx512vl",
+    not(miri)
+))]
+fn rook_rank_avx512(s: usize, occ: Bitboard) -> Bitboard {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi64, _mm_and_si128, _mm_cmpeq_epi64_mask, _mm_maskz_ternarylogic_epi64,
+        _mm_or_si128, _mm_set1_epi64x, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8,
+        _mm_ternarylogic_epi64,
+    };
+    unsafe {
+        let low_order = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 15, 14, 13, 12, 11, 10, 9, 8);
+        let high_order = _mm_setr_epi8(8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 4, 3, 2, 1, 0);
+        let restore_high = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7);
+        let mask_lo: __m128i = core::mem::transmute(QUGIY_ROOK_MASK[s][0].p);
+        let mask_hi: __m128i = core::mem::transmute(QUGIY_ROOK_MASK[s][1].p);
+        let o: __m128i = core::mem::transmute(occ.p);
+        let o_lo = _mm_and_si128(_mm_shuffle_epi8(o, low_order), mask_lo);
+        let o_hi = _mm_and_si128(_mm_shuffle_epi8(o, high_order), mask_hi);
+        let minus_one = _mm_set1_epi64x(-1);
+        // imm 0x28 = (a ^ b) & c.
+        let r_lo = _mm_ternarylogic_epi64::<0x28>(o_lo, _mm_add_epi64(o_lo, minus_one), mask_lo);
+        let r_hi = _mm_maskz_ternarylogic_epi64::<0x28>(
+            _mm_cmpeq_epi64_mask(o_lo, _mm_setzero_si128()),
+            o_hi,
+            _mm_add_epi64(o_hi, minus_one),
+            mask_hi,
+        );
+        Bitboard {
+            p: core::mem::transmute::<__m128i, [u64; 2]>(_mm_or_si128(
+                _mm_shuffle_epi8(r_lo, low_order),
+                _mm_shuffle_epi8(r_hi, restore_high),
+            )),
+        }
+    }
+}
+
+/// The bishop attack, AVX-512 form: the four rays of [`BishopMasks`] side by
+/// side in one 512-bit register, one 128-bit word per ray.
+///
+/// SAFETY: as [`rook_rank_avx512`]; the `transmute`s bit-cast between
+/// [`BishopMasks`] / `[u64; 2]` and the equally-sized `__m512i` / `__m128i`.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512dq",
+    target_feature = "avx512vl",
+    not(miri)
+))]
+fn bishop_attacks_avx512(s: usize, occ: Bitboard) -> Bitboard {
+    use core::arch::x86_64::{
+        __m128i, __m256i, __m512i, _mm_or_si128, _mm256_castsi256_si128, _mm256_extracti128_si256,
+        _mm256_or_si256, _mm512_add_epi64, _mm512_and_si512, _mm512_broadcast_i64x2,
+        _mm512_castsi512_si256, _mm512_cmpeq_epi64_mask, _mm512_extracti64x4_epi64,
+        _mm512_maskz_ternarylogic_epi64, _mm512_set1_epi64, _mm512_setr_epi64,
+        _mm512_setzero_si512, _mm512_shuffle_epi8,
+    };
+    unsafe {
+        let mask: __m512i = core::mem::transmute(BISHOP_MASKS[s]);
+        // Bytes kept in the two forward words, reversed in the two backward ones.
+        let reverse_upper = _mm512_setr_epi64(
+            0x0706_0504_0302_0100,
+            0x0f0e_0d0c_0b0a_0908,
+            0x0706_0504_0302_0100,
+            0x0f0e_0d0c_0b0a_0908,
+            0x0809_0a0b_0c0d_0e0f,
+            0x0001_0203_0405_0607,
+            0x0809_0a0b_0c0d_0e0f,
+            0x0001_0203_0405_0607,
+        );
+        let o_in: __m128i = core::mem::transmute(occ.p);
+        let o = _mm512_and_si512(
+            mask,
+            _mm512_shuffle_epi8(_mm512_broadcast_i64x2(o_in), reverse_upper),
+        );
+        // Low words (even lanes) are always live; a high word only when its
+        // low word is empty. The odd lanes' flags that the shift moves onto
+        // even lanes change nothing, those lanes being live anyway.
+        let empty = _mm512_cmpeq_epi64_mask(o, _mm512_setzero_si512());
+        let live = 0x55 | (empty << 1);
+        let decremented = _mm512_add_epi64(o, _mm512_set1_epi64(-1));
+        // imm 0x28 = (a ^ b) & c.
+        let changed = _mm512_maskz_ternarylogic_epi64::<0x28>(live, o, decremented, mask);
+        let rays = _mm512_shuffle_epi8(changed, reverse_upper);
+        let pairs: __m256i = _mm256_or_si256(
+            _mm512_castsi512_si256(rays),
+            _mm512_extracti64x4_epi64::<1>(rays),
+        );
+        Bitboard {
+            p: core::mem::transmute::<__m128i, [u64; 2]>(_mm_or_si128(
+                _mm256_castsi256_si128(pairs),
+                _mm256_extracti128_si256::<1>(pairs),
+            )),
+        }
+    }
+}
+
+/// The rook's horizontal (rank) effect.
+fn rook_rank(s: usize, occ: Bitboard) -> Bitboard {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512dq",
+        target_feature = "avx512vl",
+        not(miri)
+    ))]
+    {
+        rook_rank_avx512(s, occ)
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512dq",
+        target_feature = "avx512vl",
+        not(miri)
+    )))]
+    {
+        rook_rank_portable(s, occ)
+    }
+}
+
+/// Squares a bishop on `sq` attacks under occupancy `occ`.
 pub fn bishop_attacks(sq: Square, occ: Bitboard) -> Bitboard {
     let s = sq.index() as usize;
-    let mask_lo = QUGIY_BISHOP_MASK[s][0].p;
-    let mask_hi = QUGIY_BISHOP_MASK[s][1].p;
-
-    let occ2 = bb256_broadcast(occ.p);
-    let rocc2 = bb256_broadcast(lane_byte_reverse(occ.p));
-
-    let (hi, lo) = bb256_unpack(rocc2, occ2);
-    let hi = bb256_and(hi, mask_hi);
-    let lo = bb256_and(lo, mask_lo);
-
-    let (t1, t0) = bb256_pair_decrement(hi, lo);
-    let t1 = bb256_and(bb256_xor(t1, hi), mask_hi);
-    let t0 = bb256_and(bb256_xor(t0, lo), mask_lo);
-
-    let (hi2, lo2) = bb256_unpack(t1, t0);
-    Bitboard {
-        p: bb256_merge(bb256_or(bb256_byte_reverse(hi2), lo2)),
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512dq",
+        target_feature = "avx512vl",
+        not(miri)
+    ))]
+    {
+        bishop_attacks_avx512(s, occ)
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512dq",
+        target_feature = "avx512vl",
+        not(miri)
+    )))]
+    {
+        bishop_attacks_portable(s, occ)
     }
 }
 
@@ -1592,92 +1473,112 @@ mod tests {
         }
     }
 
-    /// The baked mask tables equal an in-test recomputation mirroring
-    /// `Bitboards::init`.
-    #[test]
-    fn qugiy_mask_tables_match_recomputation() {
-        for s in 0..N {
-            let left = Bitboard::from_raw(RAY_BITS[2][s]).p;
-            let right = Bitboard::from_raw(RAY_BITS[3][s]).p;
-            let right_rev = cbyte_reverse(right);
-            let (hi, lo) = cunpack(right_rev, left);
-            assert_eq!(QUGIY_ROOK_MASK[s][0].p, lo, "rook mask lo at {s}");
-            assert_eq!(QUGIY_ROOK_MASK[s][1].p, hi, "rook mask hi at {s}");
-
-            let mut diag = [[0u64; 2]; 4];
-            for d in 0..4 {
-                let step = Bitboard::from_raw(RAY_BITS[BISHOP_DIAG_DIRS[d]][s]).p;
-                diag[d] = if BISHOP_DIAG_REV[d] {
-                    cbyte_reverse(step)
-                } else {
-                    step
-                };
+    /// The squares from `(file, rank)` stepping by `(df, dr)` to the edge, the
+    /// origin excluded, walking board coordinates rather than any table. With
+    /// `occ`, the walk stops after the first occupied square.
+    fn coord_ray(s: usize, df: i8, dr: i8, occ: Option<Bitboard>) -> Bitboard {
+        let mut bb = Bitboard::EMPTY;
+        let (mut f, mut r) = (file_of(s) + df, rank_of(s) + dr);
+        while on_board(f, r) {
+            let to = to_index(f, r);
+            bb = bb.or(Bitboard::single(to));
+            if occ.is_some_and(|o| o.contains_index(to)) {
+                break;
             }
-            for i in 0..2 {
-                let want = [diag[0][i], diag[1][i], diag[2][i], diag[3][i]];
-                assert_eq!(
-                    QUGIY_BISHOP_MASK[s][i].p, want,
-                    "bishop mask256 pair {i} at {s}"
-                );
+            f += df;
+            r += dr;
+        }
+        bb
+    }
+
+    /// Both mask tables equal a coordinate-walk rebuild.
+    #[test]
+    fn slider_mask_tables_match_coordinate_walk() {
+        for s in 0..N {
+            let up = coord_ray(s, 1, 0, None).p;
+            let down_rev = cbyte_reverse(coord_ray(s, -1, 0, None).p);
+            assert_eq!(
+                QUGIY_ROOK_MASK[s][0].p,
+                [up[0], down_rev[0]],
+                "rook lo at {s}"
+            );
+            assert_eq!(
+                QUGIY_ROOK_MASK[s][1].p,
+                [up[1], down_rev[1]],
+                "rook hi at {s}"
+            );
+
+            let want = [
+                coord_ray(s, 1, -1, None).p,
+                coord_ray(s, 1, 1, None).p,
+                cbyte_reverse(coord_ray(s, -1, -1, None).p),
+                cbyte_reverse(coord_ray(s, -1, 1, None).p),
+            ];
+            for (k, w) in want.iter().enumerate() {
+                assert_eq!(BISHOP_MASKS[s].ray[k].p, *w, "bishop ray {k} at {s}");
             }
         }
     }
 
-    /// A third bishop oracle: one diagonal's occupancy-limited ray via the
-    /// Bitboard-level `rayEffect`. Its per-diagonal masks are rebuilt in-test,
-    /// the production table being the packed pair form.
-    fn diag_ray_oracle(mask: [u64; 2], occ: [u64; 2], reverse: bool) -> [u64; 2] {
-        let mut bb = if reverse { lane_byte_reverse(occ) } else { occ };
-        bb = lane_and(bb, mask);
-        let bb_minus = lane_decrement(bb);
-        bb = lane_and(lane_xor(bb, bb_minus), mask);
-        if reverse { lane_byte_reverse(bb) } else { bb }
+    /// One ray through a true 128-bit decrement, independent of the per-word
+    /// borrow the kernels use.
+    fn ray_u128_oracle(mask: [u64; 2], occ: [u64; 2]) -> [u64; 2] {
+        let join = |p: [u64; 2]| (p[0] as u128) | ((p[1] as u128) << 64);
+        let m = join(mask);
+        let o = join(occ) & m;
+        let r = (o ^ o.wrapping_sub(1)) & m;
+        [r as u64, (r >> 64) as u64]
     }
 
-    fn bishop_attacks_four_ray_oracle(sq: Square, occ: Bitboard) -> Bitboard {
-        let s = sq.index() as usize;
+    fn bishop_attacks_u128_oracle(s: usize, occ: Bitboard) -> Bitboard {
+        let m = &BISHOP_MASKS[s].ray;
+        let rocc = cbyte_reverse(occ.p);
         let mut r = [0u64; 2];
-        for k in 0..4 {
-            let step = Bitboard::from_raw(RAY_BITS[BISHOP_DIAG_DIRS[k]][s]).p;
-            let mask = if BISHOP_DIAG_REV[k] {
-                cbyte_reverse(step)
+        for (k, ray) in m.iter().enumerate() {
+            let part = if k < BISHOP_RAY_FORWARD {
+                ray_u128_oracle(ray.p, occ.p)
             } else {
-                step
+                cbyte_reverse(ray_u128_oracle(ray.p, rocc))
             };
-            r = lane_or(r, diag_ray_oracle(mask, occ.p, BISHOP_DIAG_REV[k]));
+            r = [r[0] | part[0], r[1] | part[1]];
         }
         Bitboard { p: r }
     }
 
-    /// `bishopEffect` evaluated purely through the scalar `u64[4]` twins. On an
-    /// AVX2 host this is the only exercise the fallback ops get.
-    fn bishop_attacks_scalar256_oracle(sq: Square, occ: Bitboard) -> Bitboard {
-        let s = sq.index() as usize;
-        let mask_lo = QUGIY_BISHOP_MASK[s][0].p;
-        let mask_hi = QUGIY_BISHOP_MASK[s][1].p;
-
-        let occ2 = bb256_broadcast_scalar(occ.p);
-        let rocc2 = bb256_broadcast_scalar(cbyte_reverse(occ.p));
-
-        let (hi, lo) = bb256_unpack_scalar(rocc2, occ2);
-        let hi = bb256_and_scalar(hi, mask_hi);
-        let lo = bb256_and_scalar(lo, mask_lo);
-
-        let (t1, t0) = bb256_pair_decrement_scalar(hi, lo);
-        let t1 = bb256_and_scalar(bb256_xor_scalar(t1, hi), mask_hi);
-        let t0 = bb256_and_scalar(bb256_xor_scalar(t0, lo), mask_lo);
-
-        let (hi2, lo2) = bb256_unpack_scalar(t1, t0);
-        Bitboard {
-            p: bb256_merge_scalar(bb256_or_scalar(bb256_byte_reverse_scalar(hi2), lo2)),
-        }
+    /// Every implementation of the bishop attack and the rook's rank attack
+    /// this build compiles, on one square and occupancy.
+    fn slider_kernels(s: usize, occ: Bitboard) -> Vec<(&'static str, Bitboard, Bitboard)> {
+        let sq = Square::from_index(s as u8).unwrap();
+        #[allow(unused_mut)]
+        let mut v = vec![
+            ("bishop", bishop_attacks(sq, occ), rook_rank(s, occ)),
+            (
+                "portable",
+                bishop_attacks_portable(s, occ),
+                rook_rank_portable(s, occ),
+            ),
+        ];
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512dq",
+            target_feature = "avx512vl",
+            not(miri)
+        ))]
+        v.push((
+            "avx512",
+            bishop_attacks_avx512(s, occ),
+            rook_rank_avx512(s, occ),
+        ));
+        v
     }
 
-    /// The production bishop and horse against both other oracles, over the
-    /// structural corpus plus 100k deterministic pseudo-random occupancies.
+    /// Every implementation against the 128-bit oracle and the ray walk, over
+    /// the structural corpus plus 100k deterministic pseudo-random occupancies.
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn bishop_matches_four_ray_and_scalar256_oracles() {
+    fn slider_kernels_match_oracles_on_random_occupancies() {
         let mut state: u128 = 0xF00D_CAFE_1234_5678_9ABC_DEF0_0FED_CBA9;
         let mut rng = move || {
             state ^= state << 13;
@@ -1691,25 +1592,86 @@ mod tests {
         }
         for occ in occs {
             let occ_bb = Bitboard::from_raw(occ);
-            for from in all_squares() {
-                let prod = bishop_attacks(from, occ_bb);
-                assert_eq!(
-                    prod,
-                    bishop_attacks_four_ray_oracle(from, occ_bb),
-                    "bishop vs four-ray oracle from {from:?} occ {occ:#x}",
-                );
-                assert_eq!(
-                    prod,
-                    bishop_attacks_scalar256_oracle(from, occ_bb),
-                    "bishop vs scalar256 oracle from {from:?} occ {occ:#x}",
-                );
-                assert_eq!(
-                    horse_attacks(from, occ_bb),
-                    prod | KING_ATTACKS[0][from.index() as usize],
-                    "horse from {from:?} occ {occ:#x}",
-                );
+            for s in 0..N {
+                let bishop = bishop_attacks_u128_oracle(s, occ_bb);
+                let rank = coord_ray(s, 1, 0, Some(occ_bb)) | coord_ray(s, -1, 0, Some(occ_bb));
+                for (name, b, r) in slider_kernels(s, occ_bb) {
+                    assert_eq!(b, bishop, "{name} bishop at {s} occ {occ:#x}");
+                    assert_eq!(r, rank, "{name} rook rank at {s} occ {occ:#x}");
+                }
             }
         }
+    }
+
+    /// For every square and each of its four lines, every occupancy of the
+    /// line's squares, with pseudo-random noise off the line and in the spare
+    /// lane bits, the origin both empty and occupied: every slider form of
+    /// every implementation against a coordinate walk.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn sliders_match_coordinate_walk_on_every_line_occupancy() {
+        let mut state: u64 = 0x2026_1123_9E37_79B9;
+        let mut rng = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        const AXES: [(i8, i8); 4] = [(0, 1), (1, 0), (1, 1), (1, -1)];
+        let walk = |s: usize, df: i8, dr: i8, occ: Bitboard| coord_ray(s, df, dr, Some(occ));
+        let mut cases = 0u64;
+        for s in 0..N {
+            let sq = Square::from_index(s as u8).unwrap();
+            let origin = Bitboard::single(s);
+            for (df, dr) in AXES {
+                let line = coord_ray(s, df, dr, None) | coord_ray(s, -df, -dr, None);
+                let squares: Vec<usize> = line.squares().map(|q| q.index() as usize).collect();
+                for pattern in 0u32..(1 << squares.len()) {
+                    let noise = Bitboard { p: [rng(), rng()] };
+                    let mut occ = Bitboard {
+                        p: [
+                            noise.p[0] & !line.p[0] & !origin.p[0],
+                            noise.p[1] & !line.p[1] & !origin.p[1],
+                        ],
+                    };
+                    for (i, &q) in squares.iter().enumerate() {
+                        if pattern & (1 << i) != 0 {
+                            occ = occ.or(Bitboard::single(q));
+                        }
+                    }
+                    for origin_occupied in [false, true] {
+                        if origin_occupied {
+                            occ = occ.or(origin);
+                        }
+                        let file = walk(s, 0, 1, occ) | walk(s, 0, -1, occ);
+                        let rank = walk(s, 1, 0, occ) | walk(s, -1, 0, occ);
+                        let bishop = walk(s, 1, 1, occ)
+                            | walk(s, -1, -1, occ)
+                            | walk(s, 1, -1, occ)
+                            | walk(s, -1, 1, occ);
+                        for (name, b, r) in slider_kernels(s, occ) {
+                            assert_eq!(b, bishop, "{name} bishop at {s} occ {:x?}", occ.p);
+                            assert_eq!(r, rank, "{name} rook rank at {s} occ {:x?}", occ.p);
+                        }
+                        assert_eq!(rook_file(s, occ), file, "rook file at {s}");
+                        assert_eq!(rook_attacks(sq, occ), file | rank, "rook at {s}");
+                        assert_eq!(
+                            lance_attacks(Color::Black, sq, occ),
+                            walk(s, 0, -1, occ),
+                            "black lance at {s}"
+                        );
+                        assert_eq!(
+                            lance_attacks(Color::White, sq, occ),
+                            walk(s, 0, 1, occ),
+                            "white lance at {s}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        // 81 squares x 4 lines x 2^(line length) x 2 origin states.
+        assert_eq!(cases, 106_504);
     }
 
     #[test]
