@@ -19,7 +19,7 @@ Along `S*5c K5bx5c G*5b K5cx5b`, ply 4 repeats the root board with Black's hand
 strictly poorer. `ENABLE_QUICK_DRAW` (`Position::is_repetition` in `source/position.cpp`) has no
 `st->repetition < ply` root gate, so it adjudicates `REPETITION_INFERIOR`
 immediately; the non-QUICK_DRAW gate evaluates `4 < 4`, declines, and searches
-on. At depth 3 that is 3,913 nodes versus 3,924.
+on. At depth 3 that is 6,015 nodes versus 6,049.
 
 ## Schema
 

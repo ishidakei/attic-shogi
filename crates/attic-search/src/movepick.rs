@@ -116,19 +116,21 @@ fn take_scratch() -> PickerScratch {
 
 /// The reference `partial_insertion_sort`: a stable descending insertion sort
 /// over the elements scoring at or above `limit`, leaving the rest toward the
-/// tail in unspecified order. Equal-scored elements keep their input order, so
-/// a full sort tie-breaks on generation order.
+/// tail. Equal-scored elements keep their input order, so a full sort
+/// tie-breaks on generation order.
+///
+/// The first element joins the sorted run only when it reaches `limit`, like
+/// every other. The order of the elements left below `limit` is observable —
+/// the picker yields them in buffer order — so where the first element is
+/// below `limit` it ends up in the slot of the first element promoted past it.
 fn partial_insertion_sort(a: &mut [ExtMove], limit: i32) {
-    if a.is_empty() {
-        return;
-    }
     let mut sorted_end = 0usize;
-    for p in 1..a.len() {
+    for p in 0..a.len() {
         if a[p].value >= limit {
             let tmp = a[p];
-            sorted_end += 1;
             a[p] = a[sorted_end];
             let mut q = sorted_end;
+            sorted_end += 1;
             while q != 0 && a[q - 1].value < tmp.value {
                 a[q] = a[q - 1];
                 q -= 1;
@@ -1061,6 +1063,38 @@ mod tests {
         out
     }
 
+    fn sorted_values(values: &[i32], limit: i32) -> Vec<i32> {
+        let mut a: Vec<ExtMove> = values
+            .iter()
+            .map(|&value| ExtMove {
+                mv: Move::none(),
+                value,
+            })
+            .collect();
+        partial_insertion_sort(&mut a, limit);
+        a.iter().map(|e| e.value).collect()
+    }
+
+    /// A first element below the limit is not part of the sorted run: the
+    /// first promotion swaps it out to the promoted element's slot, which
+    /// decides where it sits among the unsorted tail.
+    #[test]
+    fn partial_sort_moves_a_below_limit_first_element_into_the_tail() {
+        assert_eq!(sorted_values(&[-10, 5, -20, 7], 0), [7, 5, -20, -10]);
+        assert_eq!(sorted_values(&[-10, -30, 5, -20], 0), [5, -30, -10, -20]);
+    }
+
+    /// With the first element at or above the limit, the sorted run starts
+    /// with it, and a full sort is stable on equal values.
+    #[test]
+    fn partial_sort_keeps_an_above_limit_first_element_in_the_run() {
+        assert_eq!(sorted_values(&[3, -10, 5, -20, 7], 0), [7, 5, 3, -20, -10]);
+        assert_eq!(sorted_values(&[2, 9, 2, 9], i32::MIN), [9, 9, 2, 2]);
+        assert_eq!(sorted_values(&[-1, 4], 0), [4, -1]);
+        assert_eq!(sorted_values(&[4, -1], 0), [4, -1]);
+        assert_eq!(sorted_values(&[], 0), Vec::<i32>::new());
+    }
+
     fn legal_moves(p: &Position) -> Vec<Move> {
         let mut v = Vec::new();
         p.generate_legal_all(&mut v);
@@ -1613,7 +1647,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn illegal_quiet_in_buffer_reorders_the_legal_quiets() {
-        // Hand-computed partial-sort tail swap driven purely by a
+        // Hand-computed partial-sort reordering driven purely by a
         // pseudo-legal-but-illegal quiet's presence in the scored buffer.
         //
         // Position (Black to move): a Black knight on 1g is pinned to the Black
@@ -1621,18 +1655,19 @@ mod tests {
         // (N-1g-2e) is illegal. That knight move also gives direct check to the
         // White king on 3g, so it scores the +16384 direct-check bonus; every
         // other quiet scores the uniform `clear()` value
-        //   2*0 + 2*(-1338) + 5*(-586) = -5606.
-        // At depth 1 the `QUIET_INIT` limit is `-3560 * 1 = -3560`: the -5606
+        //   2*(-5) + 2*(-1292) + 5*(-553) = -5359.
+        // At depth 1 the `QUIET_INIT` limit is `-3560 * 1 = -3560`: the -5359
         // quiets fall *below* it (never promoted by `partial_insertion_sort`),
-        // while the illegal knight move at 11293 clears it and is promoted.
+        // while the illegal knight move at 11025 clears it and is promoted.
         //
         // Generation order (`generate_quiets`, file-major) puts the three legal
-        // pawn pushes at buffer indices 0..3 and the illegal knight move at
-        // index 3. The single promotion executes `a[3] = a[1]` (relocating the
-        // second pawn) then inserts the knight at the front — so filtering the
-        // illegal move back out leaves the pawns in the order p0, p2, p1 rather
-        // than p0, p1, p2. A legal-only buffer would never promote anything and
-        // would emit p0, p1, p2, so this test fails against that shape.
+        // pawn pushes p0, p1, p2 at buffer indices 0..3 and the illegal knight
+        // move at index 3. No element before the knight reaches the limit, so
+        // the sorted run is empty when the knight is promoted: it takes slot 0
+        // and p0 moves into the knight's slot 3. Filtering the illegal move back
+        // out leaves the pawns in the order p1, p2, p0 rather than p0, p1, p2.
+        // A legal-only buffer would never promote anything and would emit p0,
+        // p1, p2, so this test fails against that shape.
         let p = pos("8l/9/6k2/9/9/PPP6/8N/9/8K b - 1");
         assert!(!p.in_check(), "Black is not in check → quiet stages run");
 
@@ -1666,7 +1701,7 @@ mod tests {
         }
 
         // Drive the real picker with the reference `clear()` histories (no
-        // lowPlyHistory fill, so the -5091 baseline is exact).
+        // lowPlyHistory fill, so the -5359 baseline is exact).
         let h = WorkerHistories::new();
         let mut mp = main_picker(&p, None, 1, 0);
         let mut emitted = Vec::new();
@@ -1680,12 +1715,12 @@ mod tests {
             !emitted.contains(&knight_illegal.to_string()),
             "the illegal quiet is filtered at yield: {emitted:?}",
         );
-        // The tail swap: p0, then p2 and p1 in *swapped* order. Under a
+        // The rotation: p1, p2, then p0 from the knight's slot. Under a
         // legal-only buffer this would be 7f7e, 8f8e, 9f9e.
         assert_eq!(
             &emitted[..3],
-            &["7f7e".to_string(), "9f9e".to_string(), "8f8e".to_string()],
-            "the illegal quiet's promotion swaps the last two pawns; \
+            &["8f8e".to_string(), "9f9e".to_string(), "7f7e".to_string()],
+            "the illegal quiet's promotion moves the first pawn behind the others; \
              legal-only ordering (7f7e, 8f8e, 9f9e) must fail here",
         );
     }

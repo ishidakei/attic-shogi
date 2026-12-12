@@ -146,7 +146,7 @@ impl CapturePieceToHistory {
         Self::default()
     }
 
-    /// Overwrite every entry with `v`; the reference's init is `-742`.
+    /// Overwrite every entry with `v`; the reference's init is `-731`.
     pub fn fill(&mut self, v: i16) {
         self.table.iter_mut().for_each(|e| *e = v);
     }
@@ -246,7 +246,7 @@ impl PieceToHistory {
         Self::default()
     }
 
-    /// Overwrite every entry with `v`; the reference's init is `-586`.
+    /// Overwrite every entry with `v`; the reference's init is `-553`.
     pub fn fill(&mut self, v: i16) {
         self.table.iter_mut().for_each(|e| *e = v);
     }
@@ -288,7 +288,7 @@ impl LowPlyHistory {
         Self::default()
     }
 
-    /// Overwrite every entry with `v`; the reference's init is `102`.
+    /// Overwrite every entry with `v`; the reference's init is `105`.
     pub fn fill(&mut self, v: i16) {
         self.table.iter_mut().for_each(|e| *e = v);
     }
@@ -342,10 +342,10 @@ impl CorrChannel {
 }
 
 /// Reference `clear()` init values of the shared tables: correction entries
-/// `-5`, pawn entries `-1338`, continuation entries `-586`.
+/// `-5`, pawn entries `-1292`, continuation entries `-553`.
 const CORRECTION_INIT: i16 = -5;
-const PAWN_INIT: i16 = -1338;
-const CONTINUATION_INIT: i16 = -586;
+const PAWN_INIT: i16 = -1292;
+const CONTINUATION_INIT: i16 = -553;
 
 /// [`apply_gravity`] on an atomic entry: a plain relaxed load-modify-store
 /// rather than a CAS loop, because the reference leaves its read-modify-write
@@ -595,7 +595,7 @@ impl ContinuationHistory {
         Self::default()
     }
 
-    /// Overwrite every entry with `v`; the reference's init is `-586`.
+    /// Overwrite every entry with `v`; the reference's init is `-553`.
     pub fn fill(&self, v: i16) {
         for e in self.table.iter() {
             e.store(v, Ordering::Relaxed);
@@ -634,13 +634,23 @@ impl ContinuationHistory {
 }
 
 /// `TTMoveHistory`: a single gravity entry.
-#[derive(Default)]
 pub struct TtMoveHistory {
     entry: i16,
 }
 
+/// The value the reference's `clear()` gives `ttMoveHistory`.
+const TT_MOVE_HISTORY_INIT: i16 = -40;
+
+impl Default for TtMoveHistory {
+    fn default() -> Self {
+        Self {
+            entry: TT_MOVE_HISTORY_INIT,
+        }
+    }
+}
+
 impl TtMoveHistory {
-    /// A fresh, zero entry.
+    /// A fresh entry at the reference's init value.
     pub fn new() -> Self {
         Self::default()
     }
@@ -700,17 +710,17 @@ mod shared_tests {
         let _ = SharedHistories::new(0);
     }
 
-    /// Init values: pawn `-1338`, correction `-5`, continuation `-586`, across
+    /// Init values: pawn `-1292`, correction `-5`, continuation `-553`, across
     /// distinct slots.
     #[test]
     #[cfg_attr(miri, ignore)]
     fn init_values() {
         let sh = SharedHistories::new(1);
-        assert_eq!(sh.pawn_get(0, bp(), to()), -1338);
-        assert_eq!(sh.pawn_get(0xFFFF, bp(), to()), -1338);
+        assert_eq!(sh.pawn_get(0, bp(), to()), -1292);
+        assert_eq!(sh.pawn_get(0xFFFF, bp(), to()), -1292);
         let last_plane = ContinuationHistory::plane_index(true, true, bp(), to());
-        assert_eq!(sh.continuation().get_at(0, bp(), to()), -586);
-        assert_eq!(sh.continuation().get_at(last_plane, bp(), to()), -586);
+        assert_eq!(sh.continuation().get_at(0, bp(), to()), -553);
+        assert_eq!(sh.continuation().get_at(last_plane, bp(), to()), -553);
         for &ch in &CHANNELS {
             assert_eq!(sh.correction_get(0, ch), -5);
             assert_eq!(sh.correction_get(0x1FFFF, ch), -5);

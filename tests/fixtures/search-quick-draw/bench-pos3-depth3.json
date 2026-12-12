@@ -4,7 +4,7 @@
   "hash_mb": 256,
   "fv_scale": 28,
   "bestmove": "6f5g",
-  "score": { "cp": 30 },
-  "nodes": 5777,
-  "pv": ["6f5g", "2d5g+", "6h5g"]
+  "score": { "cp": -84 },
+  "nodes": 6015,
+  "pv": ["6f5g", "2d5g+", "G*6b", "5b4a", "6h5g"]
 }
