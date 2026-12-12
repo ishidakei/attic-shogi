@@ -6,6 +6,7 @@ use crate::move_::Move;
 use crate::movegen::try_find_king;
 use crate::piece::{Piece, PieceKind};
 use crate::square::Square;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// The seven piece kinds that can be held in hand.
 const HAND_KINDS: [PieceKind; 7] = [
@@ -18,11 +19,119 @@ const HAND_KINDS: [PieceKind; 7] = [
     PieceKind::Rook,
 ];
 
-/// Maximum look-back, in plies, for repetition detection
-/// (`Position::max_repetition_ply`). The walk is capped here regardless of
-/// `plies_from_null`, because looking further back is rarely productive and
-/// measurably slows the engine.
-const MAX_REPETITION_PLY: i32 = 16;
+/// Number of states the position keeps: the current one and the 511 before it.
+/// Older states are overwritten, so nothing reaches further back than that.
+pub const MAX_HIST: usize = 512;
+
+/// The deepest path the search plays above its root.
+const MAX_PLY: usize = 246;
+
+// A full-depth search path, plus the default 16-ply look-back and the root,
+// must fit in the ring without overwriting a state the look-back still reads.
+const _: () = assert!(MAX_HIST >= MAX_PLY + 17);
+const _: () = assert!(MAX_HIST.is_power_of_two());
+
+/// Default look-back, in plies, for repetition detection. The walk is capped
+/// regardless of `plies_from_null`, because looking further back is rarely
+/// productive and measurably slows the engine.
+const DEFAULT_MAX_REPETITION_PLY: i32 = 16;
+
+/// The look-back the `quick-draw` query walks: a fixed 16 plies, which
+/// [`Position::set_max_repetition_ply`] does not change.
+#[cfg(feature = "quick-draw")]
+const QUICK_DRAW_REPETITION_PLY: i32 = 16;
+
+/// Process-wide repetition look-back, shared by every position as the
+/// reference's static setting is. See [`Position::set_max_repetition_ply`].
+static MAX_REPETITION_PLY: AtomicI32 = AtomicI32::new(DEFAULT_MAX_REPETITION_PLY);
+
+/// Whether a look-back of `ply` keeps every state it reads intact while a
+/// search plays [`MAX_PLY`] plies above the root: the ring then holds the
+/// look-back, the root and the whole path, `ply + MAX_PLY + 1` states.
+const fn repetition_window_fits(ply: i32) -> bool {
+    ply >= 0 && (ply as usize) + MAX_PLY < MAX_HIST
+}
+
+/// The post-move states of a [`Position`], in a ring of [`MAX_HIST`] slots.
+///
+/// `len` counts every state pushed and not yet popped, so it can exceed the
+/// ring; only the newest `min(len, MAX_HIST)` are held. The slots grow on
+/// demand up to `MAX_HIST`, so a short game never allocates the whole ring.
+/// A pop only moves `len` back: a state overwritten while the ring was further
+/// ahead stays lost, which is why the look-back is bounded by
+/// [`repetition_window_fits`].
+#[derive(Debug, Clone)]
+struct StateRing {
+    slots: Vec<StateInfo>,
+    len: usize,
+}
+
+impl StateRing {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, state: StateInfo) {
+        let slot = self.len & (MAX_HIST - 1);
+        if slot < self.slots.len() {
+            self.slots[slot] = state;
+        } else {
+            self.slots.push(state);
+        }
+        self.len += 1;
+    }
+
+    fn pop(&mut self) {
+        self.len = self.len.saturating_sub(1);
+    }
+
+    /// The state `dist` pushes before the newest one, or `None` when it was
+    /// never pushed or the ring no longer holds it.
+    fn back(&self, dist: usize) -> Option<&StateInfo> {
+        if dist >= self.len || dist >= MAX_HIST {
+            return None;
+        }
+        Some(&self.slots[(self.len - 1 - dist) & (MAX_HIST - 1)])
+    }
+
+    fn last(&self) -> Option<&StateInfo> {
+        self.back(0)
+    }
+
+    #[cfg(not(feature = "quick-draw"))]
+    fn last_mut(&mut self) -> Option<&mut StateInfo> {
+        if self.len == 0 {
+            return None;
+        }
+        Some(&mut self.slots[(self.len - 1) & (MAX_HIST - 1)])
+    }
+
+    /// The held states, oldest first.
+    fn held(&self) -> impl DoubleEndedIterator<Item = &StateInfo> + '_ {
+        (0..self.len.min(MAX_HIST))
+            .rev()
+            .filter_map(move |dist| self.back(dist))
+    }
+}
+
+impl PartialEq for StateRing {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.held().eq(other.held())
+    }
+}
+
+impl Eq for StateRing {}
 
 /// Classification of a repeated position (`RepetitionState`).
 ///
@@ -115,7 +224,7 @@ pub struct Position {
     hands: [Hand; Color::COUNT],
     side_to_move: Color,
     ply: u16,
-    history: Vec<StateInfo>,
+    history: StateRing,
     /// Snapshot of the position *before the first move of the current line*.
     /// `history` records only post-move states, so the root is not otherwise
     /// recoverable, yet `is_repetition` must reach it: a four-ply cycle can
@@ -177,7 +286,7 @@ impl Position {
             hands: [Hand::empty(), Hand::empty()],
             side_to_move: Color::Black,
             ply: 1,
-            history: Vec::new(),
+            history: StateRing::new(),
             root: None,
             board_key: 0,
             hand_key: 0,
@@ -257,6 +366,27 @@ impl Position {
     /// `st->pliesFromNull` of the current state; `0` before any move.
     pub fn plies_from_null(&self) -> i32 {
         self.current_plies_from_null()
+    }
+
+    /// The repetition look-back, in plies, shared by every position. The
+    /// default is 16.
+    pub fn max_repetition_ply() -> i32 {
+        MAX_REPETITION_PLY.load(Ordering::Relaxed)
+    }
+
+    /// Set the repetition look-back shared by every position. Returns `false`
+    /// and keeps the previous value when `ply` is negative or when a search
+    /// path of the maximum depth would overwrite states the look-back reads
+    /// (`ply + 246 >= MAX_HIST`, so 265 is the largest accepted value).
+    ///
+    /// The `quick-draw` query walks a fixed 16 plies and ignores this value;
+    /// it bounds the look-back computed on every move in the other build.
+    pub fn set_max_repetition_ply(ply: i32) -> bool {
+        if !repetition_window_fits(ply) {
+            return false;
+        }
+        MAX_REPETITION_PLY.store(ply, Ordering::Relaxed);
+        true
     }
 
     /// Full 64-bit Zobrist key: `board_key ^ hand_key`. A pure function of
@@ -565,7 +695,7 @@ impl Position {
     }
 
     pub fn undo_move(&mut self, m: Move, undo: Undo) {
-        let _ = self.history.pop();
+        self.history.pop();
         // An empty stack means an `undo_move` with no matching `do_move`, so
         // there is no parent value to restore.
         self.check_info = match self.check_info_stack.pop() {
@@ -663,7 +793,7 @@ impl Position {
 
     /// Undo the [`Self::do_null_move`] that reached the current position.
     pub fn undo_null_move(&mut self) {
-        let _ = self.history.pop();
+        self.history.pop();
         self.check_info = match self.check_info_stack.pop() {
             Some(ci) => ci,
             None => self.compute_check_info(),
@@ -689,7 +819,7 @@ impl Position {
     /// 1 and a 4-fold completion returns 4.
     pub fn position_occurrences(&self) -> usize {
         self.history
-            .iter()
+            .held()
             .filter(|s| self.matches_current_state(s))
             .count()
     }
@@ -700,11 +830,12 @@ impl Position {
     /// Empty when there is no prior occurrence.
     #[cfg(test)]
     pub(crate) fn history_since_last_distinct(&self) -> impl Iterator<Item = &StateInfo> + '_ {
-        let len = self.history.len();
+        let held: Vec<&StateInfo> = self.history.held().collect();
+        let len = held.len();
         let start = if len == 0 {
             len
         } else {
-            match self.history[..len - 1]
+            match held[..len - 1]
                 .iter()
                 .rposition(|s| self.matches_current_state(s))
             {
@@ -712,18 +843,22 @@ impl Position {
                 None => len,
             }
         };
-        self.history[start..len].iter()
+        held.into_iter().skip(start)
     }
 
-    /// The state exactly `dist` plies back, or `None` past the recorded root.
-    /// The timeline is `[root, history[0], …, history[len-1] == current]`, so
-    /// `dist == len` is the root.
+    /// The state exactly `dist` plies back, or `None` past the recorded root or
+    /// past what the ring holds. The timeline is `[root, history[0], …,
+    /// history[len-1] == current]`, so `dist == len` is the root; like every
+    /// other state it is reachable only while `dist < MAX_HIST`.
     fn state_back(&self, dist: usize) -> Option<&StateInfo> {
         let len = self.history.len();
+        if dist >= MAX_HIST {
+            return None;
+        }
         match len.cmp(&dist) {
             std::cmp::Ordering::Less => None,
             std::cmp::Ordering::Equal => self.root.as_ref(),
-            std::cmp::Ordering::Greater => Some(&self.history[len - 1 - dist]),
+            std::cmp::Ordering::Greater => self.history.back(dist),
         }
     }
 
@@ -748,7 +883,7 @@ impl Position {
     /// state reached through `do_move` does.
     #[cfg(not(feature = "quick-draw"))]
     fn compute_repetition(&self) -> (i32, i32, RepetitionState) {
-        let end = MAX_REPETITION_PLY.min(self.current_plies_from_null());
+        let end = Self::max_repetition_ply().min(self.current_plies_from_null());
         // A repetition needs at least a four-ply cycle to return.
         if end < 4 {
             return (0, 0, RepetitionState::None);
@@ -835,7 +970,7 @@ impl Position {
     ///   literal 16 rather than the search ply.
     #[cfg(feature = "quick-draw")]
     pub fn is_repetition(&self, _ply: u16) -> RepetitionState {
-        let end = MAX_REPETITION_PLY.min(self.current_plies_from_null());
+        let end = QUICK_DRAW_REPETITION_PLY.min(self.current_plies_from_null());
         // A repetition needs at least a four-ply cycle to return to the same
         // position with the same side to move.
         if end < 4 {
@@ -1142,6 +1277,90 @@ mod tests {
         let post_do_len = p.history.len();
         p.undo_move(m, undo);
         assert_eq!(p.history.len(), post_do_len - 1);
+    }
+
+    /// Both kings step aside and back: the start position recurs every 4 plies.
+    const KING_CYCLE: [&str; 4] = ["5i6h", "5a6b", "6h5i", "6b5a"];
+    /// Both rooks step aside and back, from a position whose kings are home.
+    const ROOK_CYCLE: [&str; 4] = ["2h3h", "8b7b", "3h2h", "7b8b"];
+
+    fn play_cycle(p: &mut Position, cycle: &[&str; 4], plies: usize) -> Vec<(Move, Undo)> {
+        (0..plies)
+            .map(|i| {
+                let m = crate::move_::parse_usi_move(cycle[i % 4], p).expect("legal move");
+                (m, p.do_move(m))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repetition_look_back_refuses_values_from_the_ring_bound_on() {
+        let bound = (MAX_HIST - MAX_PLY) as i32;
+        assert_eq!(bound, 266);
+        let before = Position::max_repetition_ply();
+        assert_eq!(before, DEFAULT_MAX_REPETITION_PLY);
+        // Only refusals and a re-set of the current value: an accepted change
+        // would move the look-back under tests running in the same process.
+        for ply in [i32::MIN, -1, bound, bound + 1, MAX_HIST as i32, i32::MAX] {
+            assert!(!Position::set_max_repetition_ply(ply), "{ply} accepted");
+            assert_eq!(Position::max_repetition_ply(), before, "{ply} changed it");
+        }
+        assert!(Position::set_max_repetition_ply(before));
+        assert_eq!(Position::max_repetition_ply(), before);
+
+        assert!(repetition_window_fits(0));
+        assert!(repetition_window_fits(DEFAULT_MAX_REPETITION_PLY));
+        assert!(repetition_window_fits(bound - 1));
+        assert!(!repetition_window_fits(bound));
+        assert!(!repetition_window_fits(-1));
+    }
+
+    #[test]
+    fn repetition_is_detected_in_a_game_longer_than_the_ring() {
+        let mut p = Position::startpos();
+        let plies = MAX_HIST + 12;
+        let _ = play_cycle(&mut p, &KING_CYCLE, plies);
+        assert_eq!(p.history.len(), plies);
+        assert_eq!(p.history.held().count(), MAX_HIST);
+        assert_eq!(p.is_repetition(16), RepetitionState::Draw);
+
+        // The states older than the ring, the start position among them, are
+        // out of reach.
+        assert!(p.state_back(MAX_HIST - 1).is_some());
+        assert!(p.state_back(MAX_HIST).is_none());
+        assert!(p.state_back(plies).is_none());
+        assert_eq!(p.position_occurrences(), MAX_HIST / 4);
+
+        let copy = p.clone();
+        assert_eq!(copy, p);
+        assert_eq!(copy.is_repetition(16), RepetitionState::Draw);
+    }
+
+    /// The bound on the look-back is the deepest search path: after a path of
+    /// `MAX_PLY` plies is played and unwound, every state within the largest
+    /// accepted look-back is intact, and the one just past it was overwritten.
+    #[test]
+    fn full_depth_path_keeps_the_largest_accepted_look_back_intact() {
+        let mut p = Position::startpos();
+        let _ = play_cycle(&mut p, &KING_CYCLE, MAX_HIST + 12);
+        let largest = MAX_HIST - MAX_PLY - 1;
+        assert!(repetition_window_fits(largest as i32));
+        let before: Vec<Option<StateInfo>> =
+            (0..MAX_HIST).map(|d| p.state_back(d).cloned()).collect();
+        let key = p.key();
+
+        let path = play_cycle(&mut p, &ROOK_CYCLE, MAX_PLY);
+        for (m, undo) in path.into_iter().rev() {
+            p.undo_move(m, undo);
+        }
+
+        assert_eq!(p.key(), key);
+        for (d, state) in before.iter().enumerate().take(largest + 1) {
+            assert_eq!(p.state_back(d), state.as_ref(), "state {d} plies back");
+        }
+        assert!(p.state_back(largest + 1).is_some());
+        assert_ne!(p.state_back(largest + 1), before[largest + 1].as_ref());
+        assert_eq!(p.is_repetition(16), RepetitionState::Draw);
     }
 
     #[test]
@@ -1846,9 +2065,10 @@ mod tests {
         p.hands = last.hands;
         p.set_side_to_move(last.side_to_move);
         p.refresh_keys();
-        p.history = states.to_vec();
-        for (idx, s) in p.history.iter_mut().enumerate() {
+        for (idx, s) in states.iter().enumerate() {
+            let mut s = s.clone();
             s.plies_from_null = idx as i32 + 1;
+            p.history.push(s);
         }
         p.root = Some(root);
         #[cfg(not(feature = "quick-draw"))]
