@@ -156,7 +156,7 @@ fn synthetic_network_session_matches_direct_search_choice() {
         bestmove_usi(&outcome)
     };
 
-    // The repeat `isready` exercises the idempotent reload. `Threads value 1`
+    // The repeat `isready`, with `EvalDir` unchanged, keeps the loaded network. `Threads value 1`
     // makes the driver's choice match the direct `run_root` above: the default
     // four workers share and pollute the table.
     let session = format!(

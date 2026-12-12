@@ -83,11 +83,11 @@ fn format_score(v: Value) -> String {
     }
 }
 
-/// A loaded evaluation network paired with the `nn.bin` path it came from.
+/// A loaded evaluation network and its per-node replicas.
 ///
-/// The path is retained so `isready` is idempotent: a repeat with the same
-/// `<EvalDir>/nn.bin` reuses the already-loaded [`Search`] instead of parsing
-/// the file again.
+/// `isready` reads `<EvalDir>/nn.bin` only when
+/// [`UsiDriver::network_needs_reload`] is set; otherwise it reuses the loaded
+/// [`Search`] without opening the file.
 ///
 /// # Per-NUMA-node replication
 ///
@@ -100,7 +100,6 @@ fn format_score(v: Value) -> String {
 /// logical node, so logical nodes sharing a system node share one copy
 /// (`get_discriminator`).
 struct LoadedEval {
-    path: PathBuf,
     /// The instance the file was loaded into (the reference's replication
     /// `source`), and the clone source for the on-node replicas.
     source: Arc<Search>,
@@ -178,6 +177,15 @@ pub struct UsiDriver<R: BufRead, W: Write + Send + 'static> {
     /// The loaded network holder, present only after a successful `isready`.
     /// `go` before this is set replies `bestmove resign`.
     eval: Option<LoadedEval>,
+    /// Whether the next `isready` reads the network file. Set at construction
+    /// and whenever `EvalDir` takes a value other than the one it last took,
+    /// cleared by a successful load. As in the reference, the comparison is
+    /// against the last value set, not the directory loaded from: `A`, then
+    /// `B`, then `A` again between two `isready`s reloads `A`. A failed load
+    /// leaves it set, so the next `isready` tries again.
+    network_needs_reload: bool,
+    /// The `EvalDir` value as of the last change, starting at the default.
+    last_eval_dir: String,
     /// The shared transposition table. Sized from `USI_Hash` at every
     /// successful `isready`, cleared on `usinewgame`. `run_root` bumps the
     /// generation itself; the driver never does. `resize` / `clear` go through [`Arc::get_mut`], which
@@ -315,12 +323,15 @@ impl<R: BufRead, W: Write + Send + 'static> UsiDriver<R, W> {
         let pool = ThreadPool::with_binding(threads, bind_plan(&numa_config, &numa_bound));
         let worker_shared = build_worker_shared(&numa_config, &numa_bound, threads);
         let histories = Some(WorkerHistories::with_shared(Arc::clone(&worker_shared[0])));
+        let last_eval_dir = options.text("EvalDir").to_string();
         Self {
             reader,
             writer,
             options,
             pos: Position::startpos(),
             eval: None,
+            network_needs_reload: true,
+            last_eval_dir,
             tt: Arc::new(TranspositionTable::new()),
             histories,
             book: None,
@@ -792,6 +803,7 @@ impl<R: BufRead, W: Write + Send + 'static> UsiDriver<R, W> {
             ));
         }
         self.options.mark_fixed(canonical);
+        self.note_eval_dir_change();
 
         // `Threads` and `USI_Hash` need nothing here: the `isready` that read
         // this line applies them. `NumaPolicy` is validated now, as the
@@ -841,7 +853,7 @@ impl<R: BufRead, W: Write + Send + 'static> UsiDriver<R, W> {
         let path = self.nn_bin_path();
 
         let mut reloaded = false;
-        if !self.eval.as_ref().is_some_and(|e| e.path == path) {
+        if self.network_needs_reload {
             match Search::from_network_file_with_warnings(&path) {
                 Ok((search, warnings)) => {
                     // The loader's non-fatal warnings (hash mismatches), mirroring
@@ -850,11 +862,11 @@ impl<R: BufRead, W: Write + Send + 'static> UsiDriver<R, W> {
                         self.info_string(warning)?;
                     }
                     self.eval = Some(LoadedEval {
-                        path,
                         source: Arc::new(search),
                         // A reload starts with no replicas, dropping the stale set.
                         replicas: BTreeMap::new(),
                     });
+                    self.network_needs_reload = false;
                     reloaded = true;
                 }
                 // The resource options stay pending until an `isready` succeeds.
@@ -885,11 +897,26 @@ impl<R: BufRead, W: Write + Send + 'static> UsiDriver<R, W> {
             return self.handle_setoption_numa_policy(value);
         }
         match self.options.set_value(name, value) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.note_eval_dir_change();
+                Ok(())
+            }
             // The reference prints this bare, without `info string`.
             Err(OptionError::UnknownOption) => Formatter::new(&mut *self.lock_writer())
                 .raw_line(&format!("No such option: {name}")),
             Err(e) => self.report_option_rejection(&e),
+        }
+    }
+
+    /// The reference's `EvalDir` change handler, run after every accepted
+    /// option assignment: a value other than the last one marks the network
+    /// for reload at the next `isready`. Only an `EvalDir` assignment can
+    /// change the value compared here.
+    fn note_eval_dir_change(&mut self) {
+        let dir = self.options.text("EvalDir");
+        if dir != self.last_eval_dir {
+            self.last_eval_dir = dir.to_string();
+            self.network_needs_reload = true;
         }
     }
 
@@ -4243,6 +4270,167 @@ mod tests {
             _ => panic!("no handler wired for {line:?}"),
         }
         .expect("a write to a Vec cannot fail");
+    }
+
+    /// Two fresh evaluation directories under `$TMPDIR`, each holding a
+    /// loadable `nn.bin`; the caller removes their common parent.
+    fn two_eval_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("driver-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).expect("create dir a");
+        std::fs::create_dir_all(&b).expect("create dir b");
+        std::fs::write(a.join("nn.bin"), zero_network_bytes()).expect("write a/nn.bin");
+        std::fs::copy(a.join("nn.bin"), b.join("nn.bin")).expect("copy b/nn.bin");
+        (root, a, b)
+    }
+
+    /// The network file is read at an `isready` only when `EvalDir` took a
+    /// value other than its last one since the previous load. Removing the
+    /// file tells the two apart: an `isready` that reads it fails to load, one
+    /// that does not still replies `readyok`.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn isready_reads_the_network_only_after_eval_dir_changed() {
+        let (root, a, b) = two_eval_dirs("eval-reload");
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut driver = UsiDriver::new(io::empty(), Arc::clone(&output));
+        let set_dir = |driver: &mut UsiDriver<io::Empty, Vec<u8>>, dir: &Path| {
+            exec(
+                driver,
+                &format!("setoption name EvalDir value {}", dir.display()),
+            );
+        };
+        let isready = |driver: &mut UsiDriver<io::Empty, Vec<u8>>| -> bool {
+            output.lock().unwrap().clear();
+            exec(driver, "isready");
+            let out = shared_output(&output);
+            let ready = out.contains("readyok\n");
+            assert_eq!(ready, !out.contains("eval load failed"), "{out}");
+            ready
+        };
+
+        exec(&mut driver, "setoption name Threads value 1");
+        assert!(driver.network_needs_reload, "the first isready loads");
+        set_dir(&mut driver, &a);
+        assert!(isready(&mut driver), "a/nn.bin loads");
+        assert!(!driver.network_needs_reload);
+        let first = Arc::clone(&driver.eval.as_ref().expect("loaded").source);
+
+        std::fs::remove_file(a.join("nn.bin")).expect("remove a/nn.bin");
+        assert!(
+            isready(&mut driver),
+            "an unchanged EvalDir is not read again"
+        );
+        set_dir(&mut driver, &a);
+        assert!(!driver.network_needs_reload, "the same value is no change");
+        assert!(
+            isready(&mut driver),
+            "re-setting the same EvalDir reads nothing"
+        );
+        assert!(
+            Arc::ptr_eq(&first, &driver.eval.as_ref().unwrap().source),
+            "the loaded network is kept"
+        );
+
+        set_dir(&mut driver, &b);
+        assert!(driver.network_needs_reload);
+        assert!(isready(&mut driver), "a changed EvalDir reads b/nn.bin");
+        assert!(
+            !Arc::ptr_eq(&first, &driver.eval.as_ref().unwrap().source),
+            "the network was loaded again"
+        );
+
+        // `a`, then `b` again: the value changed twice, so `b` is read again
+        // although it is the directory already loaded.
+        std::fs::remove_file(b.join("nn.bin")).expect("remove b/nn.bin");
+        set_dir(&mut driver, &a);
+        set_dir(&mut driver, &b);
+        assert!(!isready(&mut driver), "b/nn.bin is read again and is gone");
+        assert!(driver.network_needs_reload, "a failed load keeps the flag");
+        assert!(!isready(&mut driver), "the next isready tries again");
+        std::fs::write(b.join("nn.bin"), zero_network_bytes()).expect("write b/nn.bin");
+        assert!(isready(&mut driver), "and loads once the file is back");
+        assert!(!driver.network_needs_reload);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An engine-option override of `EvalDir` marks the network for reload
+    /// just as `setoption` does, and its own value again does not.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn eval_dir_override_marks_the_network_for_reload() {
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut driver = UsiDriver::new(&b""[..], Arc::clone(&output));
+        driver.network_needs_reload = false;
+        let _ = apply_overrides(&mut driver, &output, &["EvalDir /srv/other"]);
+        assert!(driver.network_needs_reload);
+        assert_eq!(driver.last_eval_dir, "/srv/other");
+
+        // The override fixed the option: its own value again is a silent
+        // no-op, and a `setoption` of another value is ignored.
+        driver.network_needs_reload = false;
+        let _ = apply_overrides(&mut driver, &output, &["EvalDir /srv/other"]);
+        driver.handle_setoption("EvalDir", "eval").unwrap();
+        assert!(
+            !driver.network_needs_reload,
+            "a fixed EvalDir does not change"
+        );
+    }
+
+    /// After `isready`, before any `go`, every worker holds its own system
+    /// node's replica of the network, never the loaded source, and a reload
+    /// replaces every handle. A custom `NumaPolicy` turns replication on even
+    /// on a one-node machine.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn every_worker_evaluates_from_its_nodes_replica_after_isready() {
+        let (root, a, b) = two_eval_dirs("eval-replicas");
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut driver = UsiDriver::new(io::empty(), Arc::clone(&output));
+        for line in [
+            "setoption name Threads value 3",
+            "setoption name USI_Hash value 1",
+            "setoption name NumaPolicy value 0",
+            &format!("setoption name EvalDir value {}", a.display()),
+            "isready",
+        ] {
+            exec(&mut driver, line);
+        }
+        let check = |driver: &UsiDriver<io::Empty, Vec<u8>>| -> Arc<Search> {
+            assert!(driver.numa_config.requires_memory_replication());
+            assert_eq!(driver.numa_bound.len(), 3, "every worker is bound");
+            let sys = driver
+                .numa_config
+                .system_nodes_for_binding(&driver.numa_bound, &real_sysfs_options());
+            let eval = driver.eval.as_ref().expect("loaded");
+            assert_eq!(driver.worker_networks.len(), 3);
+            for (i, net) in driver.worker_networks.iter().enumerate() {
+                assert!(
+                    Arc::ptr_eq(net, &eval.replicas[&sys[i]]),
+                    "worker {i} evaluates from its node's replica"
+                );
+                assert!(
+                    !Arc::ptr_eq(net, &eval.source),
+                    "worker {i}: not the source"
+                );
+            }
+            Arc::clone(&driver.worker_networks[0])
+        };
+        assert!(shared_output(&output).contains("readyok"));
+        let before = check(&driver);
+
+        exec(
+            &mut driver,
+            &format!("setoption name EvalDir value {}", b.display()),
+        );
+        exec(&mut driver, "isready");
+        let after = check(&driver);
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "a reload replicates the new network"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The `time` field of every PV `info` line in `out`.
