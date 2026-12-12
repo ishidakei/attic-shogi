@@ -36,11 +36,6 @@ const _: () = assert!(MAX_HIST.is_power_of_two());
 /// productive and measurably slows the engine.
 const DEFAULT_MAX_REPETITION_PLY: i32 = 16;
 
-/// The look-back the `quick-draw` query walks: a fixed 16 plies, which
-/// [`Position::set_max_repetition_ply`] does not change.
-#[cfg(feature = "quick-draw")]
-const QUICK_DRAW_REPETITION_PLY: i32 = 16;
-
 /// Process-wide repetition look-back, shared by every position as the
 /// reference's static setting is. See [`Position::set_max_repetition_ply`].
 static MAX_REPETITION_PLY: AtomicI32 = AtomicI32::new(DEFAULT_MAX_REPETITION_PLY);
@@ -379,8 +374,8 @@ impl Position {
     /// path of the maximum depth would overwrite states the look-back reads
     /// (`ply + 246 >= MAX_HIST`, so 265 is the largest accepted value).
     ///
-    /// The `quick-draw` query walks a fixed 16 plies and ignores this value;
-    /// it bounds the look-back computed on every move in the other build.
+    /// It bounds the look-back of both builds: the walk the `quick-draw` query
+    /// runs, and the one computed on every move in the other build.
     pub fn set_max_repetition_ply(ply: i32) -> bool {
         if !repetition_window_fits(ply) {
             return false;
@@ -966,11 +961,24 @@ impl Position {
     /// - **The 2nd occurrence already adjudicates.** The first `board_key` hit
     ///   on the backward walk decides, so there is no fourfold requirement and
     ///   no downgrade to `Draw` for a partly-perpetual cycle.
-    /// - **The walk runs at query time**, over the same window, whose cap is a
-    ///   literal 16 rather than the search ply.
+    /// - **The walk runs at query time**, over the same window, capped by
+    ///   [`Self::max_repetition_ply`] rather than by the search ply.
     #[cfg(feature = "quick-draw")]
     pub fn is_repetition(&self, _ply: u16) -> RepetitionState {
-        let end = QUICK_DRAW_REPETITION_PLY.min(self.current_plies_from_null());
+        // The walk runs at every search node. With the default limit as a
+        // literal the compiler unrolls it; a limit read from the shared setting
+        // alone measured about 1% slower one-thread.
+        match Self::max_repetition_ply() {
+            DEFAULT_MAX_REPETITION_PLY => self.quick_draw_repetition(DEFAULT_MAX_REPETITION_PLY),
+            max_ply => self.quick_draw_repetition(max_ply),
+        }
+    }
+
+    /// The `quick-draw` walk over at most `max_ply` plies back.
+    #[cfg(feature = "quick-draw")]
+    #[inline(always)]
+    fn quick_draw_repetition(&self, max_ply: i32) -> RepetitionState {
+        let end = max_ply.min(self.current_plies_from_null());
         // A repetition needs at least a four-ply cycle to return to the same
         // position with the same side to move.
         if end < 4 {
@@ -2166,6 +2174,52 @@ mod tests {
                 "QUICK_DRAW ignores ply (ply {ply})",
             );
         }
+    }
+
+    /// Each king walks a ten-square loop, so the position first recurs after
+    /// twenty plies, beyond the default 16-ply look-back.
+    #[cfg(feature = "quick-draw")]
+    fn twenty_ply_king_loops() -> Position {
+        let mut p = Position::empty();
+        let bk = Piece::new(PieceKind::King, Color::Black);
+        let wk = Piece::new(PieceKind::King, Color::White);
+        // Down one file and back up the next: (file, rank) pairs.
+        let loop_of = |left: u8, top: u8| -> Vec<Square> {
+            let mut l: Vec<Square> = (0..5)
+                .map(|r| Square::new(left, top + r).unwrap())
+                .collect();
+            l.extend(
+                (0..5)
+                    .rev()
+                    .map(|r| Square::new(left + 1, top + r).unwrap()),
+            );
+            l
+        };
+        let bl = loop_of(0, 4);
+        let wl = loop_of(7, 0);
+        p.board_mut().set(bl[0], Some(bk));
+        p.board_mut().set(wl[0], Some(wk));
+        p.refresh_keys();
+        for i in 0..10 {
+            p.do_move(Move::make(bl[i], bl[(i + 1) % 10], bk));
+            p.do_move(Move::make(wl[i], wl[(i + 1) % 10], wk));
+        }
+        p
+    }
+
+    #[cfg(feature = "quick-draw")]
+    #[test]
+    fn quick_draw_look_back_follows_the_repetition_limit() {
+        let p = twenty_ply_king_loops();
+        assert_eq!(p.plies_from_null(), 20);
+        assert_eq!(p.quick_draw_repetition(18), RepetitionState::None);
+        assert_eq!(p.quick_draw_repetition(20), RepetitionState::Draw);
+        assert_eq!(
+            p.is_repetition(0),
+            p.quick_draw_repetition(Position::max_repetition_ply()),
+            "the query walks the configured look-back",
+        );
+        assert_eq!(p.is_repetition(0), RepetitionState::None);
     }
 
     #[cfg(not(feature = "quick-draw"))]

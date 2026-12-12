@@ -1,7 +1,7 @@
-//! `HalfKA_hm2` active-feature index extraction, ported from
-//! `eval/nnue/features/half_ka_hm2.{h,cpp}`. An `attic-state::Square` index is
-//! `file * 9 + rank`, byte-identical to the reference's `Square` numbering, so
-//! the index arithmetic carries over unchanged.
+//! `HalfKA_hm2` active-feature index extraction, ported from YaneuraOu. An
+//! `attic-state::Square` index is `file * 9 + rank`, byte-identical to the
+//! reference's `Square` numbering, so the index arithmetic carries over
+//! unchanged.
 //!
 //! A feature index is `E_KING * sq_k_code + p_adj`, where:
 //! - `sq_k_code` is the perspective's own-king square, horizontally mirrored
@@ -21,8 +21,8 @@ use crate::types::NUM_FEATURES;
 /// A single active input-feature index into the `HalfKA_hm2` feature space.
 pub type FeatureIndex = u32;
 
-/// The feature-space origin the reference initialises empty piece slots to
-/// (`EvalList::clear()`), used to pad sparse positions up to 40 slots.
+/// The feature-space origin (`BONA_PIECE_ZERO` in the reference), used to pad
+/// sparse positions up to 40 slots.
 const BONA_PIECE_ZERO: usize = 0;
 
 // Hand planes. `F_*` is the friend plane base, `E_*` the enemy one. Each span

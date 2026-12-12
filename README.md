@@ -4,7 +4,7 @@
 移植です。後述の相違点を除いて移植しています。
 
 移植元の上流コードは YaneuraOu のコミット
-`6db1b86327c9d8708aaf0a8145f45cc797ebe94c`（V9.96）の状態を基準にしています。
+`9f6efa2ef74f8372ab146486c99cb4ed2cc50327`（V9.96）の状態を基準にしています。
 
 本 README はバージョン番号の更新に合わせて更新しています。それ以外のタイミングでは、
 上記の移植元コミットより後の変更を本リポジトリが含んでいる場合があります。
@@ -126,7 +126,7 @@ objdump -d target/release/attic | grep -c '%zmm'
 ## 評価関数ファイル（`nn.bin`）
 
 本エンジンが読み込める評価関数は、YaneuraOu を
-`YANEURAOU_EDITION=YANEURAOU_ENGINE_SFNN1536` でビルドした場合と同じ、
+`YANEURAOU_EDITION=YANEURAOU_ENGINE_SFNN_halfkahm2_1536_15_32_k3k3` でビルドした場合と同じ、
 SFNNwoP1536（SFNN-1536）ネットワーク構成のものだけです。評価関数ファイルは本リポジトリに含まれていないため、
 この形式の `nn.bin` を別途用意してください。入手方法の一例として、YaneuraOu
 プロジェクトを支援する方法があります

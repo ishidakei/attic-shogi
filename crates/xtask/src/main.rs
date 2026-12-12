@@ -232,7 +232,7 @@ fn main() -> ExitCode {
     }
 }
 
-const YANEURAOU_EDITION: &str = "YANEURAOU_ENGINE_SFNN1536";
+const YANEURAOU_EDITION: &str = "YANEURAOU_ENGINE_SFNN_halfkahm2_1536_15_32_k3k3";
 const REFERENCE_SOURCE_DIR: &str = "upstream YaneuraOu/source";
 const REFERENCE_BINARY_NAME: &str = "YaneuraOu-by-gcc";
 const REFERENCE_BINARY_DEFAULT: &str = "source/YaneuraOu-by-gcc";

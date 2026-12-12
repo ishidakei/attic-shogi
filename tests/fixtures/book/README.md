@@ -32,7 +32,8 @@ the reference engine**:
    packed key, and writes `sample.ybb` + `expected.json`.
 2. The PackedSfen encoder is independently pinned bit-for-bit against the
    reference's own cshogi-produced vectors
-   (`source/position.cpp`, reproduced in
+   (the `PackedSfen` section of
+   `source/testcmd/position_test.cpp`, reproduced in
    `attic-state/src/packed_sfen.rs`).
 3. The whole `sample.ybb` was then loaded into the reference `YaneuraOu-by-gcc`
    binary as a book and probed. With the sample staged as `user_book1.ybb` (the
