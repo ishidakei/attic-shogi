@@ -60,7 +60,9 @@
 
 use std::cell::RefCell;
 
-use attic_state::{CheckSquares, ExtMove, Move, Position, piece_value};
+use attic_state::{
+    CheckSquares, ExtMove, LazyThreats, LesserThreats, Move, Position, Threats, piece_value,
+};
 
 use crate::history::{MovePlane, PieceToPlane};
 use crate::update::WorkerHistories;
@@ -146,7 +148,7 @@ fn partial_insertion_sort(a: &mut [ExtMove], limit: i32) {
 /// The moving-piece index is the reference's `moved_piece(m)`, which aliases
 /// `moved_piece_after()` — the **after-promotion** piece. The pre-move piece
 /// would index `captureHistory` wrongly for a promoting capture.
-fn score_capture(pos: &Position, m: Move, hist: &WorkerHistories) -> i32 {
+fn score_capture(pos: &Position, m: Move, hist: &WorkerHistories, threats: &Threats) -> i32 {
     let to = m.to_sq();
     let moved = m.moved_piece_after();
     // A capture's destination always holds the victim, so this arm is
@@ -154,7 +156,7 @@ fn score_capture(pos: &Position, m: Move, hist: &WorkerHistories) -> i32 {
     let Some(victim) = pos.board().get(to) else {
         return 0;
     };
-    hist.capture.get(moved, to, victim) + 7 * piece_value(victim)
+    hist.capture.get(moved, to, threats.attacks(to), victim) + 7 * piece_value(victim)
 }
 
 /// The history planes `score<EVASIONS>` reads for a non-capturing evasion,
@@ -216,14 +218,14 @@ impl<'a> QuietTables<'a> {
     }
 }
 
-/// `score<QUIETS>` for a single quiet move. The Stockfish "threat by a lesser
-/// piece" term is `#if STOCKFISH`-only, so it is omitted.
+/// `score<QUIETS>` for a single quiet move.
 fn score_quiet(
     pos: &Position,
     m: Move,
     ply: i32,
     t: &QuietTables<'_>,
     check_squares: &CheckSquares,
+    lesser: &LesserThreats,
 ) -> i32 {
     let to = m.to_sq();
     let pc = m.moved_piece_after();
@@ -233,6 +235,15 @@ fn score_quiet(
     for plane in t.cont {
         value += plane.get(pc, to);
     }
+
+    // Moving a piece off a square a cheaper enemy piece attacks is worth a
+    // bonus, moving onto one a malus. A drop has no square to leave.
+    let before = if m.is_drop() {
+        None
+    } else {
+        pos.board().get(m.from_sq()).map(|p| (p, m.from_sq()))
+    };
+    value += lesser.quiet_bonus(before, pc, to);
 
     // A bonus for a direct check that is not a losing sacrifice, read off the
     // `checkSquares` snapshot taken once at `QUIET_INIT` entry.
@@ -490,34 +501,56 @@ impl MovePicker {
     }
 
     /// Score the captures / evasions region in place against the *live* `hist`.
-    fn score_captures_in_place(&mut self, pos: &Position, hist: &WorkerHistories) {
+    fn score_captures_in_place(
+        &mut self,
+        pos: &Position,
+        hist: &WorkerHistories,
+        threats: &mut LazyThreats,
+    ) {
         let captures = &mut self.scratch.buf[0..self.end_captures];
         if self.kind == Kind::Evasion {
             let tables = EvasionTables::new(pos, hist, self.cont_planes[0]);
             for e in captures {
                 e.value = score_evasion(pos, e.mv, tables);
             }
-        } else {
+        } else if !captures.is_empty() {
+            let threats = threats.get(pos);
             for e in captures {
-                e.value = score_capture(pos, e.mv, hist);
+                e.value = score_capture(pos, e.mv, hist, threats);
             }
         }
     }
 
     /// Score the quiets region in place against the *live* `hist`.
-    fn score_quiets_in_place(&mut self, pos: &Position, hist: &WorkerHistories) {
+    fn score_quiets_in_place(
+        &mut self,
+        pos: &Position,
+        hist: &WorkerHistories,
+        threats: &mut LazyThreats,
+    ) {
+        let quiets = &mut self.scratch.buf[self.end_captures..self.end_generated];
+        if quiets.is_empty() {
+            return;
+        }
         // The board is fixed for the picker's lifetime, so one snapshot serves
         // the whole quiet region.
         let check_squares = pos.check_squares();
         let tables = QuietTables::new(pos, self.ply, hist, self.cont_planes);
-        for e in &mut self.scratch.buf[self.end_captures..self.end_generated] {
-            e.value = score_quiet(pos, e.mv, self.ply, &tables, &check_squares);
+        let lesser = threats.get(pos).by_lesser();
+        for e in quiets {
+            e.value = score_quiet(pos, e.mv, self.ply, &tables, &check_squares, &lesser);
         }
     }
 
     /// The next move in picker order, or `None` when exhausted. `hist` is read
-    /// at each stage's entry to score that stage.
-    pub fn next_move(&mut self, pos: &Position, hist: &WorkerHistories) -> Option<Move> {
+    /// at each stage's entry to score that stage; `threats` holds the node's
+    /// enemy attack maps, built on first use and shared with the search.
+    pub fn next_move(
+        &mut self,
+        pos: &Position,
+        hist: &WorkerHistories,
+        threats: &mut LazyThreats,
+    ) -> Option<Move> {
         loop {
             match self.stage {
                 // The `*_TT` stages.
@@ -539,7 +572,7 @@ impl MovePicker {
                 // perturbing order.
                 Stage::CaptureInit => {
                     self.generate_capture_list(pos);
-                    self.score_captures_in_place(pos, hist);
+                    self.score_captures_in_place(pos, hist, threats);
                     partial_insertion_sort(&mut self.scratch.buf[0..self.end_captures], i32::MIN);
                     self.cur = 0;
                     self.end_bad_captures = 0;
@@ -592,7 +625,7 @@ impl MovePicker {
                         );
                         self.end_generated = self.scratch.buf.len();
 
-                        self.score_quiets_in_place(pos, hist);
+                        self.score_quiets_in_place(pos, hist, threats);
                         partial_insertion_sort(
                             &mut self.scratch.buf[self.end_captures..self.end_generated],
                             -3560 * self.depth,
@@ -646,7 +679,7 @@ impl MovePicker {
                 // The single-list `*_INIT` stages: generate, score, full sort.
                 Stage::QcaptureInit => {
                     self.generate_capture_list(pos);
-                    self.score_captures_in_place(pos, hist);
+                    self.score_captures_in_place(pos, hist, threats);
                     partial_insertion_sort(&mut self.scratch.buf[0..self.end_captures], i32::MIN);
                     self.cur = 0;
                     self.end_cur = self.end_captures;
@@ -654,7 +687,7 @@ impl MovePicker {
                 }
                 Stage::EvasionInit => {
                     self.generate_capture_list(pos);
-                    self.score_captures_in_place(pos, hist);
+                    self.score_captures_in_place(pos, hist, threats);
                     partial_insertion_sort(&mut self.scratch.buf[0..self.end_captures], i32::MIN);
                     self.cur = 0;
                     self.end_cur = self.end_captures;
@@ -662,7 +695,7 @@ impl MovePicker {
                 }
                 Stage::ProbcutInit => {
                     self.generate_capture_list(pos);
-                    self.score_captures_in_place(pos, hist);
+                    self.score_captures_in_place(pos, hist, threats);
                     partial_insertion_sort(&mut self.scratch.buf[0..self.end_captures], i32::MIN);
                     self.cur = 0;
                     self.end_cur = self.end_captures;
@@ -701,7 +734,7 @@ impl MovePicker {
 mod twin {
     use std::cell::RefCell;
 
-    use attic_state::{Move, Position};
+    use attic_state::{Move, Position, Threats};
 
     use super::{
         EvasionTables, ExtMove, GOOD_QUIET_THRESHOLD, Kind, QuietTables, partial_insertion_sort,
@@ -893,7 +926,7 @@ mod twin {
                 let value = if self.kind == Kind::Evasion {
                     score_evasion(pos, m, evasion_tables)
                 } else {
-                    score_capture(pos, m, hist)
+                    score_capture(pos, m, hist, &Threats::of(pos))
                 };
                 self.scratch.scored.push(ExtMove { mv: m, value });
             }
@@ -931,9 +964,10 @@ mod twin {
             self.scratch.scored.clear();
             let check_squares = pos.check_squares();
             let tables = QuietTables::new(pos, self.ply, hist, self.cont_planes);
+            let lesser = Threats::of(pos).by_lesser();
             for i in 0..self.scratch.raw_quiets.len() {
                 let m = self.scratch.raw_quiets[i];
-                let value = score_quiet(pos, m, self.ply, &tables, &check_squares);
+                let value = score_quiet(pos, m, self.ply, &tables, &check_squares, &lesser);
                 self.scratch.scored.push(ExtMove { mv: m, value });
             }
             partial_insertion_sort(&mut self.scratch.scored, -3560 * self.depth);
@@ -1048,7 +1082,7 @@ mod tests {
     /// Drive a picker to exhaustion against `hist`, collecting USI strings.
     fn collect_usi(mut mp: MovePicker, p: &Position, hist: &WorkerHistories) -> Vec<String> {
         let mut out = Vec::new();
-        while let Some(m) = mp.next_move(p, hist) {
+        while let Some(m) = mp.next_move(p, hist, &mut LazyThreats::new()) {
             out.push(format_usi_move(m));
         }
         out
@@ -1057,7 +1091,7 @@ mod tests {
     /// Drive a picker to exhaustion, collecting moves.
     fn collect_moves(mut mp: MovePicker, p: &Position, hist: &WorkerHistories) -> Vec<Move> {
         let mut out = Vec::new();
-        while let Some(m) = mp.next_move(p, hist) {
+        while let Some(m) = mp.next_move(p, hist, &mut LazyThreats::new()) {
             out.push(m);
         }
         out
@@ -1353,7 +1387,7 @@ mod tests {
     fn split_and_check(p: &Position, hist: &WorkerHistories, emitted: &[Move]) -> bool {
         let is_cap = |m: Move| !m.is_drop() && p.board().get(m.to_sq()).is_some();
         let first_quiet = emitted.iter().position(|&m| !is_cap(m));
-        let cap_score = |m: Move| score_capture(p, m, hist);
+        let cap_score = |m: Move| score_capture(p, m, hist, &Threats::of(p));
         match first_quiet {
             None => emitted
                 .iter()
@@ -1384,7 +1418,7 @@ mod tests {
         let mut mp = main_picker(&p, None, 6, 3);
         mp.skip_quiet_moves();
         let mut kept = Vec::new();
-        while let Some(m) = mp.next_move(&p, &h) {
+        while let Some(m) = mp.next_move(&p, &h, &mut LazyThreats::new()) {
             kept.push(m);
         }
 
@@ -1409,12 +1443,12 @@ mod tests {
         let mut mp = main_picker(&p, None, 6, 3);
         let mut seen = Vec::new();
         for _ in 0..2 {
-            if let Some(m) = mp.next_move(&p, &h) {
+            if let Some(m) = mp.next_move(&p, &h, &mut LazyThreats::new()) {
                 seen.push(m);
             }
         }
         mp.skip_quiet_moves();
-        while let Some(m) = mp.next_move(&p, &h) {
+        while let Some(m) = mp.next_move(&p, &h, &mut LazyThreats::new()) {
             seen.push(m);
         }
         let full_caps: std::collections::HashSet<Move> =
@@ -1475,6 +1509,70 @@ mod tests {
         }
     }
 
+    /// A quiet move off a square a cheaper enemy piece attacks scores its piece
+    /// value times 20 more than it would with no enemy attacks, and one onto
+    /// such a square that much less; a drop is judged by its landing square.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn quiet_scoring_adds_the_threat_by_a_lesser_piece_term() {
+        // The white pawn on 5e attacks 5f, where the black silver stands; the
+        // black gold on 3g can step onto 3f, which the white pawn on 3e attacks.
+        let p = pos("4k4/9/9/9/2p1p4/4S4/2G6/9/K8 b P 1");
+        let quiet_board = pos("4k4/9/9/9/9/4S4/2G6/9/K8 b P 1");
+        let h = init_histories();
+        let tables = QuietTables::new(&p, 3, &h, SENTINEL_PLANES);
+        let cs = p.check_squares();
+        let lesser = Threats::of(&p).by_lesser();
+        let none = Threats::of(&quiet_board).by_lesser();
+        let silver = Piece::new(PieceKind::Silver, Color::Black);
+        let gold = Piece::new(PieceKind::Gold, Color::Black);
+        let pawn = Piece::new(PieceKind::Pawn, Color::Black);
+        let sq = |f, r| Square::new(f, r).unwrap();
+        let term = |m: Move| {
+            score_quiet(&p, m, 3, &tables, &cs, &lesser)
+                - score_quiet(&p, m, 3, &tables, &cs, &none)
+        };
+
+        let leave = Move::make(sq(4, 5), sq(5, 6), silver);
+        assert_eq!(term(leave), piece_value(silver) * 20);
+        let enter = Move::make(sq(6, 6), sq(6, 5), gold);
+        assert_eq!(term(enter), -piece_value(gold) * 20);
+        let neutral = Move::make(sq(6, 6), sq(6, 7), gold);
+        assert_eq!(term(neutral), 0);
+        // A pawn is the cheapest piece: nothing threatens it by a lesser one.
+        let drop_pawn = Move::make_drop(PieceKind::Pawn, Color::Black, sq(6, 5));
+        assert_eq!(drop_pawn.moved_piece_after(), pawn);
+        assert_eq!(term(drop_pawn), 0);
+        let drop_gold = Move::make_drop(PieceKind::Gold, Color::Black, sq(6, 5));
+        assert_eq!(term(drop_gold), -piece_value(gold) * 20);
+    }
+
+    /// A capture is scored from the history slot of whether its destination
+    /// is attacked.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn capture_scoring_reads_the_slot_of_the_destination_threat() {
+        // The white gold on 5c defends the pawn on 5d; the pawn on 1d is bare.
+        let p = pos("4k4/9/4g4/4p3p/4R3R/9/9/9/K8 b - 1");
+        let mut h = init_histories();
+        let rook = Piece::new(PieceKind::Rook, Color::Black);
+        let wp = Piece::new(PieceKind::Pawn, Color::White);
+        let sq = |f, r| Square::new(f, r).unwrap();
+        let defended = Move::make(sq(4, 4), sq(4, 3), rook);
+        let bare = Move::make(sq(0, 4), sq(0, 3), rook);
+        h.capture.update(rook, sq(4, 3), true, wp, 4000);
+        h.capture.update(rook, sq(0, 3), false, wp, 2000);
+        let t = Threats::of(&p);
+        assert!(t.attacks(sq(4, 3)) && !t.attacks(sq(0, 3)));
+        let v = |m: Move| score_capture(&p, m, &h, &t);
+        assert_eq!(
+            v(defended),
+            h.capture.get(rook, sq(4, 3), true, wp) + 7 * 90
+        );
+        assert_eq!(v(bare), h.capture.get(rook, sq(0, 3), false, wp) + 7 * 90);
+        assert!(v(defended) > v(bare));
+    }
+
     /// Quiets are scored at `QUIET_INIT`, *after* the captures have been
     /// emitted, so a `mainHistory` bump landing between the two must surface the
     /// bumped quiet first.
@@ -1493,7 +1591,7 @@ mod tests {
         let mut base_quiets = Vec::new();
         {
             let mut mp0 = main_picker(&p, None, 6, 5);
-            while let Some(m) = mp0.next_move(&p, &h0) {
+            while let Some(m) = mp0.next_move(&p, &h0, &mut LazyThreats::new()) {
                 if !is_capture(&p, m) {
                     base_quiets.push(m);
                 }
@@ -1518,13 +1616,13 @@ mod tests {
         // scoring must read the bump and surface `b` ahead of `a`.
         let mut h = init_histories();
         let mut mp = main_picker(&p, None, 6, 5);
-        let first = mp.next_move(&p, &h).unwrap();
+        let first = mp.next_move(&p, &h, &mut LazyThreats::new()).unwrap();
         assert!(is_capture(&p, first), "the good capture must lead");
 
         h.main.update(us, b, 20_000);
 
         let mut quiets = Vec::new();
-        while let Some(m) = mp.next_move(&p, &h) {
+        while let Some(m) = mp.next_move(&p, &h, &mut LazyThreats::new()) {
             if !is_capture(&p, m) {
                 quiets.push(m);
             }
@@ -1570,7 +1668,8 @@ mod tests {
         // frozen instead.
         let victim = p.board().get(cap_b.to_sq()).unwrap();
         let moved = cap_b.moved_piece_after();
-        h.capture.update(moved, cap_b.to_sq(), victim, 12_000);
+        h.capture
+            .update(moved, cap_b.to_sq(), false, victim, 12_000);
 
         // Fresh picker, no TT, both captures scored at CAPTURE_INIT against the
         // updated table: cap_b (bumped) must now precede cap_a.
@@ -1585,13 +1684,14 @@ mod tests {
         // construction.
         let mut h2 = init_histories();
         let mut mp = MovePicker::new_main_search(&p, Some(cap_a), 6, 0, SENTINEL_PLANES, false);
-        let tt_out = mp.next_move(&p, &h2).unwrap();
+        let tt_out = mp.next_move(&p, &h2, &mut LazyThreats::new()).unwrap();
         assert_eq!(tt_out, cap_a, "TT move leads");
         // Bump cap_b between the TT stage and CAPTURE_INIT.
-        h2.capture.update(moved, cap_b.to_sq(), victim, 12_000);
+        h2.capture
+            .update(moved, cap_b.to_sq(), false, victim, 12_000);
         let rest = {
             let mut v = Vec::new();
-            while let Some(m) = mp.next_move(&p, &h2) {
+            while let Some(m) = mp.next_move(&p, &h2, &mut LazyThreats::new()) {
                 v.push(m);
             }
             v
@@ -1637,7 +1737,7 @@ mod tests {
             q_target.to_sq(),
             30_000,
         );
-        let first = mp.next_move(&p, &h).unwrap();
+        let first = mp.next_move(&p, &h, &mut LazyThreats::new()).unwrap();
         assert_eq!(
             first, q_target,
             "the quiet whose live continuation cell was bumped must lead"
@@ -1705,7 +1805,7 @@ mod tests {
         let h = WorkerHistories::new();
         let mut mp = main_picker(&p, None, 1, 0);
         let mut emitted = Vec::new();
-        while let Some(m) = mp.next_move(&p, &h) {
+        while let Some(m) = mp.next_move(&p, &h, &mut LazyThreats::new()) {
             emitted.push(format_usi_move(m));
         }
 
@@ -1808,7 +1908,7 @@ mod tests {
                 prod.skip_quiet_moves();
                 twin.skip_quiet_moves();
             }
-            let a = prod.next_move(&p, hist);
+            let a = prod.next_move(&p, hist, &mut LazyThreats::new());
             let b = twin.next_move(&p, hist);
             assert_eq!(
                 a,
@@ -1837,7 +1937,7 @@ mod tests {
         let mut twin = TwinMovePicker::new_qsearch(&p, tt, SENTINEL_PLANES, false);
         let mut n = 0usize;
         loop {
-            let a = prod.next_move(&p, hist);
+            let a = prod.next_move(&p, hist, &mut LazyThreats::new());
             let b = twin.next_move(&p, hist);
             assert_eq!(a, b, "qsearch diverged at step {n} for {sfen}");
             if a.is_none() {
@@ -1854,7 +1954,7 @@ mod tests {
         let mut twin = TwinMovePicker::new_probcut(&p, None, threshold, false);
         let mut n = 0usize;
         loop {
-            let a = prod.next_move(&p, hist);
+            let a = prod.next_move(&p, hist, &mut LazyThreats::new());
             let b = twin.next_move(&p, hist);
             assert_eq!(
                 a, b,

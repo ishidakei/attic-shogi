@@ -7,7 +7,7 @@ edition = "2024"
 # One version for every workspace member. It expresses how far upstream
 # YaneuraOu has been tracked and nothing else — never bumped for a divergence,
 # fix, or addition. The USI `id name` derives from it.
-version = "9.96.0"
+version = "10.0.0-beta"
 
 [workspace.lints.cargo]
 unused_dependencies = "deny"

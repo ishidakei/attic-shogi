@@ -41,7 +41,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use attic_eval::{Accumulator, FinnyCache, MoveDelta, NnueNetwork, evaluate_with};
-use attic_state::{Color, Move, Piece, PieceKind, Position, RepetitionState, piece_value};
+use attic_state::{
+    Color, LazyThreats, Move, Piece, PieceKind, Position, RepetitionState, piece_value,
+};
 use attic_storage::{Bound, TranspositionTable, TtSlot, Value};
 
 use crate::history::{ContinuationCorrectionHistory, ContinuationHistory, CorrChannel};
@@ -1219,6 +1221,8 @@ impl<'a> QSearch<'a> {
     /// The core recursive qsearch.
     fn qsearch(&mut self, pos: &mut Position, ply: i32, mut alpha: Value, beta: Value) -> Value {
         let pv_node = self.pv_node;
+        // The enemy attack maps of this node, built on first use.
+        let mut threats = LazyThreats::new();
 
         // -----------------------------------------------------------------
         // Step 1. Initialize node.
@@ -1436,7 +1440,7 @@ impl<'a> QSearch<'a> {
 
         let mut best_move = Move::none();
 
-        while let Some(mv) = mp.next_move(pos, &self.histories) {
+        while let Some(mv) = mp.next_move(pos, &self.histories, &mut threats) {
             // The MovePicker yields only legal moves, so the reference's
             // `if (!pos.legal(move)) continue;` is already applied.
 
@@ -1480,6 +1484,8 @@ impl<'a> QSearch<'a> {
 
             // Step 7. Make and search.
             let acc_delta = MoveDelta::from_move(pos, mv);
+            self.stack[Self::si(ply)].capture_to_attacked =
+                capture && threats.get(pos).attacks(mv.to_sq());
             self.nodes += 1; // sole node-count increment (worker do_move, 2072).
             let undo = pos.do_move_with_check(mv, gives_check);
             // The reference sets these *inside* `do_move`, for qsearch moves
@@ -1700,9 +1706,6 @@ impl QSearch<'_> {
         // exact loss, or a mate a later iteration loses, rolls back to.
         let mut last_best_score: Value = -VALUE_INFINITE;
         let mut last_best_pv: Vec<Move> = Vec::new();
-        // Plies a fail high at the root keeps off the following iterations'
-        // first line, given back two per iteration.
-        let mut fail_high_recovery: i32 = 0;
         // This worker's own node count, not the aggregate, when the latest
         // iteration's first line finished: see `line_budget_terms`.
         let mut total_effort: u64 = 0;
@@ -1796,21 +1799,14 @@ impl QSearch<'_> {
 
                 // fail-high count: each fail high shaves a ply off adjustedDepth.
                 let mut failed_high_cnt = 0;
-                if pv_idx == 0 {
-                    fail_high_recovery = (fail_high_recovery - 2).max(0);
-                }
 
                 // This PV line's search value, set by every aspiration attempt.
                 let mut best_value;
 
                 // Re-search until the value lands inside the window.
                 loop {
-                    let adjusted_depth = 1.max(
-                        root_depth
-                            - failed_high_cnt
-                            - fail_high_recovery
-                            - 3 * (search_again_counter + 1) / 4,
-                    );
+                    let adjusted_depth =
+                        1.max(root_depth - failed_high_cnt - 3 * (search_again_counter + 1) / 4);
                     self.root_depth = root_depth;
                     // Slot 0 still holds the root refresh seeded above.
                     self.acc_depth = 0;
@@ -1860,12 +1856,6 @@ impl QSearch<'_> {
                         break;
                     }
                     delta += 49 * delta / 128;
-                }
-
-                // The depth a fail high took off this iteration's first line is
-                // given back gradually over the next ones.
-                if failed_high_cnt > 0 && pv_idx == 0 {
-                    fail_high_recovery = (failed_high_cnt + 1) / 2 + 2;
                 }
 
                 iter_best_value = best_value;
@@ -2404,10 +2394,12 @@ impl QSearch<'_> {
         if let (true, Some(cap_piece)) = (capture, captured) {
             (973 * piece_value(cap_piece)
                 + 124
-                    * self
-                        .histories
-                        .capture
-                        .get(moved_piece, mv.to_sq(), cap_piece))
+                    * self.histories.capture.get(
+                        moved_piece,
+                        mv.to_sq(),
+                        self.stack[s].capture_to_attacked,
+                        cap_piece,
+                    ))
                 / 128
         } else if capture {
             // A capture always carries a victim, so this arm is unreachable;
@@ -2525,6 +2517,8 @@ impl QSearch<'_> {
     ) -> Value {
         // `Root` is a PV node, so `pv_node` is also true there.
         let root_node = root_moves.is_some();
+        // The enemy attack maps of this node, built on first use.
+        let mut threats = LazyThreats::new();
         let all_node = !(pv_node || cut_node);
 
         // Dive into qsearch when the depth reaches zero. qsearch runs at the
@@ -2919,7 +2913,7 @@ impl QSearch<'_> {
             // while a verification search is in flight.
             if cut_node
                 && static_eval + 50 * self.stack[s].prior_nmp_fail_high
-                    >= beta - 13 * depth - 46 * improving as i32 + 390
+                    >= beta - 14 * depth - 46 * improving as i32 + 368
                 && !excluded_move.is_ok()
                 && ply >= self.nmp_min_ply
                 && beta >= -2000
@@ -2932,6 +2926,7 @@ impl QSearch<'_> {
                     - (self.thread_idx() & 1) as i32;
                 r -= self.seek_mate as i32 * r / 2;
                 self.stack[s].current_move = Move::null();
+                self.stack[s].capture_to_attacked = false;
                 self.stack[s].cont_hist = NULL_MOVE_CONT_PLANE;
                 self.stack[s].cont_corr = ContinuationCorrectionHistory::SENTINEL_PLANE;
                 pos.do_null_move();
@@ -2985,6 +2980,12 @@ impl QSearch<'_> {
                         self.stack[s].prior_nmp_fail_high += 1;
                         return null_value;
                     }
+                } else if null_value >= beta - 57 && depth >= 2 {
+                    // The pass only just failed low, so a real move likely holds
+                    // beta: the rest of the node searches one ply shallower. An
+                    // unproven winning null score, which the branch above does
+                    // not return, lands here too.
+                    depth -= 1;
                 }
             }
             // The verification search re-entered on this node's own `ss`, so it
@@ -3011,11 +3012,12 @@ impl QSearch<'_> {
                     prob_cut_beta - static_eval,
                     self.generate_all_legal_moves,
                 );
-                while let Some(mv) = mp.next_move(pos, &self.histories) {
+                while let Some(mv) = mp.next_move(pos, &self.histories, &mut threats) {
                     if mv == excluded_move || !pos.is_legal(mv) {
                         continue;
                     }
                     let acc_delta = MoveDelta::from_move(pos, mv);
+                    self.stack[s].capture_to_attacked = threats.get(pos).attacks(mv.to_sq());
                     self.nodes += 1;
                     let undo = pos.do_move(mv);
                     let moved = mv.moved_piece_after();
@@ -3100,7 +3102,7 @@ impl QSearch<'_> {
         // -----------------------------------------------------------------
         // Step 13. Loop through the moves.
         // -----------------------------------------------------------------
-        while let Some(mv) = mp.next_move(pos, &self.histories) {
+        while let Some(mv) = mp.next_move(pos, &self.histories, &mut threats) {
             if mv == excluded_move {
                 continue;
             }
@@ -3145,9 +3147,18 @@ impl QSearch<'_> {
                 let mut lmr_depth = new_depth - r / 1024;
                 if capture || gives_check {
                     let victim = pos.board().get(mv.to_sq());
+                    let to_attacked = threats.get(pos).attacks(mv.to_sq());
                     let capt_hist = match victim {
-                        Some(v) => self.histories.capture.get(moved_piece, mv.to_sq(), v),
-                        None => self.histories.capture.get_empty(moved_piece, mv.to_sq()),
+                        Some(v) => {
+                            self.histories
+                                .capture
+                                .get(moved_piece, mv.to_sq(), to_attacked, v)
+                        }
+                        None => {
+                            self.histories
+                                .capture
+                                .get_empty(moved_piece, mv.to_sq(), to_attacked)
+                        }
                     };
                     if !gives_check && lmr_depth < 8 {
                         let futility_value = static_eval
@@ -3300,6 +3311,7 @@ impl QSearch<'_> {
             // Make the move. The root effort counts the move's own node.
             let node_count = self.nodes;
             let acc_delta = MoveDelta::from_move(pos, mv);
+            self.stack[s].capture_to_attacked = capture && threats.get(pos).attacks(mv.to_sq());
             self.nodes += 1;
             let undo = pos.do_move_with_check(mv, gives_check);
             self.stack[s].current_move = mv;
@@ -3310,46 +3322,53 @@ impl QSearch<'_> {
             self.push_accumulator(pos, &acc_delta);
             new_depth += extension;
 
-            // Read **live**, so it reflects any singular flip from this or an
-            // earlier move in the loop. A missing table value (`VALUE_NONE`)
-            // compares above every alpha, so the value term tests it first, as
-            // YaneuraOu does.
-            if self.stack[s].tt_pv {
-                r -= 3188
-                    + pv_node as i32 * 986
-                    + (is_valid(tt_value) && tt_value > alpha) as i32 * 889
-                    + (tt_data.depth >= depth) as i32 * (834 + cut_node as i32 * 933);
-            }
-            r += 696;
-            r -= move_count * 70;
-            r -= correction_value.abs() / 25622;
-            if cut_node {
-                r += 4267 + 1031 * tt_move.is_none() as i32;
-            }
-            if tt_capture {
-                r += 1057;
-            }
-            if self.stack[s + 1].cutoff_cnt > 1 {
-                r +=
-                    257 + 1061 * (self.stack[s + 1].cutoff_cnt > 2) as i32 + 1154 * all_node as i32;
-            } else if Some(mv) == tt_move {
-                r -= 1909;
-            }
-            let stat_score = self.move_stat_score(us, moved_piece, mv, s, capture, undo.captured());
-            self.stack[s].stat_score = stat_score;
-            r -= stat_score * 429 / 4096;
-            // A quiet move that has a deficit against alpha to recover is
-            // reduced less.
-            if !capture && !is_decisive(alpha) {
-                r += 3 * (alpha - eval).clamp(-64, 96);
-            }
-            if all_node {
-                r += r * 268 / (256 * depth + 286);
-            }
-            // Mate-seeking mode reduces non-checking moves more and checking
-            // moves less.
-            if self.seek_mate && r > 0 {
-                r += (if gives_check { -r } else { r }) / 4;
+            // A non-PV node at depth one skips the reduction adjustments, as
+            // YaneuraOu does; `stat_score` then keeps the value it held before
+            // this move.
+            if pv_node || depth > 1 {
+                // Read **live**, so it reflects any singular flip from this or an
+                // earlier move in the loop. A missing table value (`VALUE_NONE`)
+                // compares above every alpha, so the value term tests it first, as
+                // YaneuraOu does.
+                if self.stack[s].tt_pv {
+                    r -= 3188
+                        + pv_node as i32 * 986
+                        + (is_valid(tt_value) && tt_value > alpha) as i32 * 889
+                        + (tt_data.depth >= depth) as i32 * (834 + cut_node as i32 * 933);
+                }
+                r += 696;
+                r -= move_count * 70;
+                r -= correction_value.abs() / 25622;
+                if cut_node {
+                    r += 4267 + 1031 * tt_move.is_none() as i32;
+                }
+                if tt_capture {
+                    r += 1057;
+                }
+                if self.stack[s + 1].cutoff_cnt > 1 {
+                    r += 257
+                        + 1061 * (self.stack[s + 1].cutoff_cnt > 2) as i32
+                        + 1154 * all_node as i32;
+                } else if Some(mv) == tt_move {
+                    r -= 1909;
+                }
+                let stat_score =
+                    self.move_stat_score(us, moved_piece, mv, s, capture, undo.captured());
+                self.stack[s].stat_score = stat_score;
+                r -= stat_score * 429 / 4096;
+                // A quiet move that has a deficit against alpha to recover is
+                // reduced less.
+                if !capture && !is_decisive(alpha) {
+                    r += 3 * (alpha - eval).clamp(-64, 96);
+                }
+                if all_node {
+                    r += r * 268 / (256 * depth + 286);
+                }
+                // Mate-seeking mode reduces non-checking moves more and checking
+                // moves less.
+                if self.seek_mate && r > 0 {
+                    r += (if gives_check { -r } else { r }) / 4;
+                }
             }
 
             // Late-move reduction / extension. A negative reduction may extend
@@ -3425,10 +3444,10 @@ impl QSearch<'_> {
             // PV full-window search.
             if pv_node && (move_count == 1 || value > alpha) {
                 self.stack[s + 1].pv.clear();
-                // From iteration depth 2 every root move is searched at depth 1
-                // or more, so a completed root search never ends in a one-move
-                // PV straight out of the quiescence search.
-                if (root_node && self.root_depth >= 2)
+                // Every root move is searched at depth 1 or more, so a root
+                // search never ends in a one-move PV straight out of the
+                // quiescence search.
+                if root_node
                     || (Some(mv) == tt_move
                         && ((is_valid(tt_value) && is_decisive(tt_value) && tt_data.depth > 0)
                             || tt_data.depth > 1))
@@ -3579,6 +3598,7 @@ impl QSearch<'_> {
                 depth + (!in_check && static_eval <= best_value) as i32,
                 tt_move.unwrap_or(Move::none()),
                 prior_capture,
+                &mut threats,
             );
             if !pv_node {
                 self.histories
@@ -3629,7 +3649,8 @@ impl QSearch<'_> {
             && let Some(pc) = pos.board().get(psq)
             && let Some(cap) = prior_captured
         {
-            self.histories.capture.update(pc, psq, cap, 847);
+            let attacked = self.stack[s - 1].capture_to_attacked;
+            self.histories.capture.update(pc, psq, attacked, cap, 847);
         }
 
         if best_value <= alpha {
@@ -5248,6 +5269,53 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    fn move_stat_score_reads_the_attacked_capture_slot() {
+        let net = zero_net();
+        let table = fresh_tt();
+        let mut q = QSearch::new(&net, &table);
+        let s = QSearch::si(2);
+        let wp = Piece::new(PieceKind::Pawn, Color::White);
+        let rook = Piece::new(PieceKind::Rook, Color::Black);
+        let to = Square::new(4, 3).unwrap();
+        let cap = Move::make(Square::new(4, 4).unwrap(), to, rook);
+        q.histories.capture.update(rook, to, true, wp, 5000);
+
+        q.stack[s].capture_to_attacked = false;
+        assert_eq!(
+            q.move_stat_score(Color::Black, rook, cap, s, true, Some(wp)),
+            -24
+        );
+        q.stack[s].capture_to_attacked = true;
+        let attacked = q.histories.capture.get(rook, to, true, wp);
+        assert_ne!(attacked, -731);
+        assert_eq!(
+            q.move_stat_score(Color::Black, rook, cap, s, true, Some(wp)),
+            (973 * 90 + 124 * attacked) / 128,
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn depth_one_non_pv_node_skips_the_reduction_adjustments() {
+        // One undefended capture, searched first and not pruned. A non-PV node
+        // at depth one leaves its stat score at the node's initial 0; a PV node
+        // at the same depth, and a non-PV node one ply deeper, compute it.
+        let net = zero_net();
+        let p = pos("8k/9/9/4p4/4R4/9/9/9/K8 b - 1");
+        let stat_score_after = |depth: i32, pv: bool| {
+            let tt = fresh_tt();
+            let mut q = QSearch::new(&net, &tt);
+            q.run_search(&mut p.clone(), 0, 1, depth, !pv, pv);
+            assert!(q.nodes > 0, "the node searched a move");
+            q.stack[QSearch::si(0)].stat_score
+        };
+        assert_eq!(stat_score_after(1, false), 0);
+        assert_ne!(stat_score_after(1, true), 0);
+        assert_ne!(stat_score_after(2, false), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn razoring_boundary_returns_qsearch_without_do_move() {
         let net = zero_net();
         // At `eval == -1` and depth 1, razoring fires at an all node above
@@ -5318,7 +5386,8 @@ mod tests {
             .find(|&m| !m.is_drop() && p.board().get(m.to_sq()).is_none())
             .expect("a quiet king move exists");
 
-        // With `eval == -1` at depth 1 the null move is tried at `beta <= -378`,
+        // With `eval == -1` at depth 1 the null move is tried at
+        // `-1 >= beta - 14 + 368`, that is `beta <= -355`,
         // and at the root the margin term is capped at `ply / 2 = 0`, so with
         // `R = 7` the child is a qsearch and no `do_move` happens. The child,
         // below a null move, also stands pat at -1, so the null value is 1.
@@ -5335,7 +5404,7 @@ mod tests {
         );
         let (v, n) = {
             let mut q = QSearch::new(&net, &tt);
-            let v = q.run_search(&mut p.clone(), -379, -378, 1, true, false);
+            let v = q.run_search(&mut p.clone(), -356, -355, 1, true, false);
             (v, q.nodes)
         };
         assert_eq!(v, 1, "null search of two kings returns the child's -(-1)");
@@ -5354,7 +5423,7 @@ mod tests {
         );
         let n2 = {
             let mut q = QSearch::new(&net, &tt2);
-            q.run_search(&mut p.clone(), -378, -377, 1, true, false);
+            q.run_search(&mut p.clone(), -355, -354, 1, true, false);
             q.nodes
         };
         assert!(n2 > 0, "at the boundary null move must not fire");
@@ -5500,10 +5569,10 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn root_search_from_depth_2_never_ends_in_a_one_move_pv() {
-        // From iteration depth 2 every root move's PV search runs at depth 1 or
-        // more, even where the late-move re-search would lower it to the
-        // quiescence search, so each completed line carries the reply too.
+    fn root_search_never_ends_in_a_one_move_pv() {
+        // Every root move's PV search runs at depth 1 or more, from the first
+        // iteration on, even where the late-move re-search would lower it to
+        // the quiescence search, so each completed line carries the reply too.
         // The fixtures hold no mate, whose line could legitimately end early.
         let zero = zero_net();
         let real = real_nn_bin()
@@ -5519,7 +5588,7 @@ mod tests {
         for net in std::iter::once(&zero).chain(real.as_ref()) {
             for sfen in SFENS {
                 let p = pos(sfen);
-                for depth in [2, 3] {
+                for depth in [1, 2, 3] {
                     let table = fresh_tt();
                     let mut q = QSearch::new(net, &table);
                     let result = q.run_worker(&p, generate_root_moves(&p, false), depth);
@@ -5680,7 +5749,7 @@ mod tests {
                     MovePicker::new_qsearch(p, tt_move, [0; 6], false),
                     MovePicker::new_main_search(p, tt_move, 6, 0, [0; 6], false),
                 ] {
-                    while let Some(m) = mp.next_move(p, &hist) {
+                    while let Some(m) = mp.next_move(p, &hist, &mut LazyThreats::new()) {
                         assert!(
                             legal_set.contains(&m),
                             "{sfen}: MovePicker yielded illegal {m:?} for tt_move={tt_move:?}"

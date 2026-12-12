@@ -53,13 +53,15 @@ const DETERMINISTIC_PV: &str = "setoption name PvInterval value 0";
 /// Which `info` line ends up last is only meaningful under [`DETERMINISTIC_PV`],
 /// so every session whose summaries are compared must send it. The `nps` and
 /// `time` fields are dropped, being wall-clock derived: two searches over the
-/// identical node sequence report different values for them.
+/// identical node sequence report different values for them. So is `hashfull`,
+/// which samples a fixed number of table clusters: the same entries land in
+/// that sample or outside it depending on the table size.
 fn go_summaries(out: &str) -> Vec<String> {
     let mut res = Vec::new();
     let mut cur_info = String::new();
     for line in out.lines() {
         if line.starts_with("info depth") {
-            cur_info = without_timing(line);
+            cur_info = without_volatile_fields(line);
         } else if line.starts_with("bestmove") {
             res.push(format!("{cur_info}\n{line}"));
             cur_info = String::new();
@@ -68,12 +70,12 @@ fn go_summaries(out: &str) -> Vec<String> {
     res
 }
 
-/// `line` with the ` nps <n>` and ` time <n>` fields removed.
-fn without_timing(line: &str) -> String {
+/// `line` with the ` nps <n>`, ` time <n>` and ` hashfull <n>` fields removed.
+fn without_volatile_fields(line: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     let mut toks = line.split(' ');
     while let Some(tok) = toks.next() {
-        if tok == "nps" || tok == "time" {
+        if tok == "nps" || tok == "time" || tok == "hashfull" {
             toks.next();
         } else {
             out.push(tok);
@@ -308,7 +310,7 @@ fn negative_depth_runs_no_iteration() {
     let s = go_summaries(&out);
     assert_eq!(s.len(), 1, "one search in:\n{out}");
     assert_eq!(
-        s[0], "info depth 1 multipv 1 score cp 0 nodes 0 hashfull 0 pv 1g1f\nbestmove 1g1f",
+        s[0], "info depth 1 multipv 1 score cp 0 nodes 0 pv 1g1f\nbestmove 1g1f",
         "go depth -3 must not search:\n{out}"
     );
 }

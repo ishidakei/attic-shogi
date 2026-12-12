@@ -3,7 +3,7 @@
   "moves": ["7g7f"],
   "depth": 2,
   "bestmove": "3c3d",
-  "score": { "cp": -144 },
-  "nodes": 1476,
+  "score": { "cp": -114 },
+  "nodes": 126,
   "pv": ["3c3d", "1g1f"]
 }

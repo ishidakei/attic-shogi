@@ -26,15 +26,16 @@ pub const MAX_HIST: usize = 512;
 /// The deepest path the search plays above its root.
 const MAX_PLY: usize = 246;
 
-// A full-depth search path, plus the default 16-ply look-back and the root,
+// A full-depth search path, plus the default 20-ply look-back and the root,
 // must fit in the ring without overwriting a state the look-back still reads.
 const _: () = assert!(MAX_HIST >= MAX_PLY + 17);
 const _: () = assert!(MAX_HIST.is_power_of_two());
 
-/// Default look-back, in plies, for repetition detection. The walk is capped
-/// regardless of `plies_from_null`, because looking further back is rarely
-/// productive and measurably slows the engine.
-const DEFAULT_MAX_REPETITION_PLY: i32 = 16;
+/// Default look-back, in plies, for repetition detection: 20, the window of
+/// the reference's tournament build, which the fixtures are captured from. The
+/// walk is capped regardless of `plies_from_null`, because looking further back
+/// is rarely productive and measurably slows the engine.
+const DEFAULT_MAX_REPETITION_PLY: i32 = 20;
 
 /// Process-wide repetition look-back, shared by every position as the
 /// reference's static setting is. See [`Position::set_max_repetition_ply`].
@@ -364,7 +365,7 @@ impl Position {
     }
 
     /// The repetition look-back, in plies, shared by every position. The
-    /// default is 16.
+    /// default is 20.
     pub fn max_repetition_ply() -> i32 {
         MAX_REPETITION_PLY.load(Ordering::Relaxed)
     }
@@ -2176,33 +2177,34 @@ mod tests {
         }
     }
 
-    /// Each king walks a ten-square loop, so the position first recurs after
-    /// twenty plies, beyond the default 16-ply look-back.
+    /// Each king walks a loop of `2 * rows` squares, so the position first
+    /// recurs after `4 * rows` plies.
     #[cfg(feature = "quick-draw")]
-    fn twenty_ply_king_loops() -> Position {
+    fn king_loops(rows: u8) -> Position {
         let mut p = Position::empty();
         let bk = Piece::new(PieceKind::King, Color::Black);
         let wk = Piece::new(PieceKind::King, Color::White);
         // Down one file and back up the next: (file, rank) pairs.
         let loop_of = |left: u8, top: u8| -> Vec<Square> {
-            let mut l: Vec<Square> = (0..5)
+            let mut l: Vec<Square> = (0..rows)
                 .map(|r| Square::new(left, top + r).unwrap())
                 .collect();
             l.extend(
-                (0..5)
+                (0..rows)
                     .rev()
                     .map(|r| Square::new(left + 1, top + r).unwrap()),
             );
             l
         };
-        let bl = loop_of(0, 4);
+        let bl = loop_of(0, 9 - rows);
         let wl = loop_of(7, 0);
+        let len = bl.len();
         p.board_mut().set(bl[0], Some(bk));
         p.board_mut().set(wl[0], Some(wk));
         p.refresh_keys();
-        for i in 0..10 {
-            p.do_move(Move::make(bl[i], bl[(i + 1) % 10], bk));
-            p.do_move(Move::make(wl[i], wl[(i + 1) % 10], wk));
+        for i in 0..len {
+            p.do_move(Move::make(bl[i], bl[(i + 1) % len], bk));
+            p.do_move(Move::make(wl[i], wl[(i + 1) % len], wk));
         }
         p
     }
@@ -2210,7 +2212,7 @@ mod tests {
     #[cfg(feature = "quick-draw")]
     #[test]
     fn quick_draw_look_back_follows_the_repetition_limit() {
-        let p = twenty_ply_king_loops();
+        let p = king_loops(5);
         assert_eq!(p.plies_from_null(), 20);
         assert_eq!(p.quick_draw_repetition(18), RepetitionState::None);
         assert_eq!(p.quick_draw_repetition(20), RepetitionState::Draw);
@@ -2219,6 +2221,16 @@ mod tests {
             p.quick_draw_repetition(Position::max_repetition_ply()),
             "the query walks the configured look-back",
         );
+    }
+
+    #[cfg(feature = "quick-draw")]
+    #[test]
+    fn quick_draw_default_look_back_is_twenty_plies() {
+        assert_eq!(Position::max_repetition_ply(), 20);
+        assert_eq!(king_loops(5).is_repetition(0), RepetitionState::Draw);
+        let p = king_loops(6);
+        assert_eq!(p.plies_from_null(), 24);
+        assert_eq!(p.quick_draw_repetition(24), RepetitionState::Draw);
         assert_eq!(p.is_repetition(0), RepetitionState::None);
     }
 

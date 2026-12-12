@@ -1,8 +1,8 @@
 {
   "sfen": "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
   "depth": 3,
-  "bestmove": "6i7h",
-  "score": { "cp": 131 },
-  "nodes": 1527,
-  "pv": ["6i7h", "8c8d"]
+  "bestmove": "1g1f",
+  "score": { "cp": 23 },
+  "nodes": 154,
+  "pv": ["1g1f", "5c5d"]
 }

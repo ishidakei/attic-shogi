@@ -15,6 +15,7 @@ pub mod search_movegen;
 pub mod see;
 pub mod sfen;
 pub mod square;
+pub mod threats;
 
 pub use bitboard::Bitboard;
 pub use board::Board;
@@ -28,3 +29,4 @@ pub use search_movegen::{CheckSquares, ExtMove};
 pub use see::piece_value;
 pub use sfen::{STARTPOS_SFEN, SfenError, format_sfen, parse_sfen};
 pub use square::Square;
+pub use threats::{LazyThreats, LesserThreats, Threats};

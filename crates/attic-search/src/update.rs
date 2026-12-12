@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use attic_state::{Color, Move, Piece, Position, Square};
+use attic_state::{Color, LazyThreats, Move, Piece, Position, Square};
 use attic_storage::Value;
 
 use crate::history::{
@@ -158,6 +158,9 @@ pub struct SearchStackCell {
     pub move_count: i32,
     /// `ss->statScore` — the reference default is `0`.
     pub stat_score: i32,
+    /// `ss->captureToAttacked` — whether this ply's move captured on a square
+    /// the opponent attacked before the move.
+    pub capture_to_attacked: bool,
     /// `ss->ply` — distance from the search root.
     pub ply: i32,
     /// `ss->staticEval` — the corrected static evaluation at this ply, read
@@ -193,6 +196,7 @@ impl Default for SearchStackCell {
             tt_pv: false,
             move_count: 0,
             stat_score: 0,
+            capture_to_attacked: false,
             ply: 0,
             static_eval: 32002,
             reduction: 0,
@@ -313,6 +317,7 @@ pub fn update_all_stats(
     depth: i32,
     tt_move: Move,
     prior_capture: bool,
+    threats: &mut LazyThreats,
 ) {
     let moved_piece = best_move.moved_piece_after();
 
@@ -340,12 +345,10 @@ pub fn update_all_stats(
         // Increase stats for the best move when it was a capture. A capture's
         // destination is always occupied, so the `if let` never falls through;
         // it just keeps the site panic-free instead of an `expect`.
-        hist.capture.update(
-            moved_piece,
-            best_move.to_sq(),
-            captured,
-            bonus * 1423 / 1024,
-        );
+        let to = best_move.to_sq();
+        let attacked = threats.get(pos).attacks(to);
+        hist.capture
+            .update(moved_piece, to, attacked, captured, bonus * 1423 / 1024);
     }
 
     // Extra penalty for a quiet early move that was not a TT move in the
@@ -369,8 +372,9 @@ pub fn update_all_stats(
     for &mv in captures_searched {
         let moved = mv.moved_piece_after();
         if let Some(captured) = pos.board().get(mv.to_sq()) {
+            let attacked = threats.get(pos).attacks(mv.to_sq());
             hist.capture
-                .update(moved, mv.to_sq(), captured, -malus * 1380 / 1024);
+                .update(moved, mv.to_sq(), attacked, captured, -malus * 1380 / 1024);
         }
     }
 }
@@ -539,8 +543,14 @@ mod tests {
         assert_eq!(hist.low_ply.get(0, m), 0);
         assert_eq!(hist.low_ply.get(LOW_PLY_HISTORY_SIZE - 1, m), 0);
         // captureHistory init -731 (occupied-victim and empty-victim slots).
-        assert_eq!(hist.capture.get(bs, to, bp), CAPTURE_HISTORY_INIT as i32);
-        assert_eq!(hist.capture.get_empty(bs, to), CAPTURE_HISTORY_INIT as i32);
+        assert_eq!(
+            hist.capture.get(bs, to, false, bp),
+            CAPTURE_HISTORY_INIT as i32
+        );
+        assert_eq!(
+            hist.capture.get_empty(bs, to, false),
+            CAPTURE_HISTORY_INIT as i32
+        );
         // pawnHistory init -1292, across distinct pawn-key planes.
         assert_eq!(hist.shared.pawn_get(0, bs, to), PAWN_HISTORY_INIT as i32);
         assert_eq!(
@@ -938,7 +948,7 @@ mod tests {
             (133 * depth - 85).min(1379) + 38 * stack[ss - 1].stat_score / 1024,
             bonus
         );
-        let pre = hist.capture.get(rook, to, captured) as i16;
+        let pre = hist.capture.get(rook, to, false, captured) as i16;
 
         update_all_stats(
             &mut hist,
@@ -952,10 +962,11 @@ mod tests {
             depth,
             Move::none(),
             false,
+            &mut LazyThreats::new(),
         );
 
         assert_eq!(
-            hist.capture.get(rook, to, captured),
+            hist.capture.get(rook, to, false, captured),
             apply_gravity(pre, bonus * 1423 / 1024, CAPTURE_HISTORY_D) as i32,
         );
     }
@@ -1004,6 +1015,7 @@ mod tests {
                 depth,
                 tt_move,
                 false,
+                &mut LazyThreats::new(),
             );
 
             // Best move mainHistory: +bonus*903/1024.
@@ -1046,7 +1058,7 @@ mod tests {
 
         let depth = 4;
         let malus = (968 * depth - 235).min(2244);
-        let pre = hist.capture.get(rook, cto, captured) as i16;
+        let pre = hist.capture.get(rook, cto, false, captured) as i16;
 
         update_all_stats(
             &mut hist,
@@ -1060,12 +1072,49 @@ mod tests {
             depth,
             Move::none(),
             false,
+            &mut LazyThreats::new(),
         );
 
         assert_eq!(
-            hist.capture.get(rook, cto, captured),
+            hist.capture.get(rook, cto, false, captured),
             apply_gravity(pre, -malus * 1380 / 1024, CAPTURE_HISTORY_D) as i32,
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn all_stats_capture_on_a_defended_square_updates_the_attacked_slot() {
+        // The white gold on 5c defends the pawn on 5d, so the rook's capture
+        // lands on an attacked square: only the attacked slot moves.
+        let pos = parse_sfen("4k4/9/4g4/4p4/4R4/9/9/9/4K4 b - 1").unwrap();
+        let mut hist = WorkerHistories::new();
+        let ss = 8usize;
+        let stack = fresh_stack(ss + 1);
+        let rook = Piece::new(PieceKind::Rook, Color::Black);
+        let to = Square::new(4, 3).unwrap();
+        let best = Move::make(Square::new(4, 4).unwrap(), to, rook);
+        let captured = pos.board().get(to).unwrap();
+        assert!(attic_state::Threats::of(&pos).attacks(to));
+        let pre_attacked = hist.capture.get(rook, to, true, captured);
+        let pre_quiet = hist.capture.get(rook, to, false, captured);
+
+        update_all_stats(
+            &mut hist,
+            &pos,
+            &stack,
+            ss,
+            best,
+            None,
+            &[],
+            &[],
+            6,
+            Move::none(),
+            false,
+            &mut LazyThreats::new(),
+        );
+
+        assert_ne!(hist.capture.get(rook, to, true, captured), pre_attacked);
+        assert_eq!(hist.capture.get(rook, to, false, captured), pre_quiet);
     }
 
     #[test]
@@ -1115,6 +1164,7 @@ mod tests {
             depth,
             Move::none(),
             false,
+            &mut LazyThreats::new(),
         );
 
         let write = -malus * 704 / 1024 * CONTHIST_BONUSES[0].1 * 95 / 65536 + 73;

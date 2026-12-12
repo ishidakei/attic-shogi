@@ -14,16 +14,18 @@
 //! reference's `FOR_TOURNAMENT` build compiles) that adjudicates
 //! `REPETITION_INFERIOR` immediately: there is no `st->repetition < ply` root
 //! gate, so a recurrence landing exactly *on* the search root still counts. The
-//! non-QUICK_DRAW gate evaluates `4 < 4` and searches on, which is worth 11
-//! extra nodes at depth 3 (3,924 vs the reference's 3,913) and cascades through
-//! the transposition table from there.
+//! non-QUICK_DRAW gate evaluates `4 < 4` and searches on. The two
+//! configurations first differ at depth 4, by one node, and the difference
+//! cascades through the transposition table from there: 31,335 nodes against
+//! 23,040 at depth 8.
 //!
 //! Both fixtures were captured from the **tournament** reference build
 //! (`cargo xtask build-reference`) with Threads=1, no book, `usinewgame` before
 //! the position, and — unlike the other search fixtures — an explicit
-//! `USI_Hash 256`, recorded in the fixture as `hash_mb`. Depth 3 is the minimal
-//! depth that reaches the diverging line; depth 8 pins that the divergence stays
-//! closed once the transposition table and the history tables are warm.
+//! `USI_Hash 256`, recorded in the fixture as `hash_mb`. At depth 3 both
+//! configurations search the same tree; depth 8 is where they differ, and pins
+//! that the quick-draw line is followed once the transposition table and the
+//! history tables are warm.
 //!
 //! This suite exists only in the `quick-draw` configuration. In the
 //! non-QUICK_DRAW one the engine is deliberately a different engine here, and

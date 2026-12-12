@@ -3,6 +3,6 @@
   "depth": 8,
   "bestmove": "8d9b+",
   "score": { "mate": 1 },
-  "nodes": 1105,
+  "nodes": 1116,
   "pv": ["8d9b+"]
 }

@@ -126,8 +126,9 @@ impl PieceToPlane<'_> {
     }
 }
 
-/// `captureHistory[pc][to][type_of(captured)]` — the capture-ordering bonus for
-/// "moved piece `pc` captures a `captured`-type piece on square `to`".
+/// `captureHistory[pc][to][attacked][type_of(captured)]` — the capture-ordering
+/// bonus for "moved piece `pc` captures a `captured`-type piece on square
+/// `to`", kept apart by whether the side not to move attacks `to`.
 pub struct CapturePieceToHistory {
     table: Box<[i16], LargePageAlloc>,
 }
@@ -135,7 +136,7 @@ pub struct CapturePieceToHistory {
 impl Default for CapturePieceToHistory {
     fn default() -> Self {
         Self {
-            table: zeroed_slice(PIECE_NB * SQ_NB * CAPTURED_NB),
+            table: zeroed_slice(PIECE_NB * SQ_NB * 2 * CAPTURED_NB),
         }
     }
 }
@@ -151,24 +152,31 @@ impl CapturePieceToHistory {
         self.table.iter_mut().for_each(|e| *e = v);
     }
 
-    fn index(moved: Piece, to: Square, captured: Piece) -> usize {
-        (piece_code(moved) * SQ_NB + to.index() as usize) * CAPTURED_NB + captured_code(captured)
+    fn base(moved: Piece, to: Square, attacked: bool) -> usize {
+        ((piece_code(moved) * SQ_NB + to.index() as usize) * 2 + attacked as usize) * CAPTURED_NB
     }
 
     /// The bonus for `moved` capturing `captured` on `to`.
-    pub fn get(&self, moved: Piece, to: Square, captured: Piece) -> i32 {
-        self.table[Self::index(moved, to, captured)] as i32
+    pub fn get(&self, moved: Piece, to: Square, attacked: bool, captured: Piece) -> i32 {
+        self.table[Self::base(moved, to, attacked) + captured_code(captured)] as i32
     }
 
     /// The entry for `moved` moving to an **empty** `to` — the index-`0` victim
     /// slot the main search reads for a non-capturing check.
-    pub fn get_empty(&self, moved: Piece, to: Square) -> i32 {
-        self.table[(piece_code(moved) * SQ_NB + to.index() as usize) * CAPTURED_NB] as i32
+    pub fn get_empty(&self, moved: Piece, to: Square, attacked: bool) -> i32 {
+        self.table[Self::base(moved, to, attacked)] as i32
     }
 
     /// Gravity-update the entry for `moved` capturing `captured` on `to`.
-    pub fn update(&mut self, moved: Piece, to: Square, captured: Piece, bonus: i32) {
-        let i = Self::index(moved, to, captured);
+    pub fn update(
+        &mut self,
+        moved: Piece,
+        to: Square,
+        attacked: bool,
+        captured: Piece,
+        bonus: i32,
+    ) {
+        let i = Self::base(moved, to, attacked) + captured_code(captured);
         self.table[i] = apply_gravity(self.table[i], bonus, CAPTURE_HISTORY_D);
     }
 }

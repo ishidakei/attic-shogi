@@ -26,8 +26,8 @@ use crate::parser::{Command, GoLimits, MATE_UNLIMITED_MS, PositionSfen, parse_li
 /// The `id name` value. Its version tracks how far upstream YaneuraOu has been
 /// ported and nothing else — it moves only on an upstream catch-up, never for a
 /// divergence, fix, or addition. The `git` suffix marks a build past the last
-/// tagged release; a tagged release snapshot carries the plain `Attic 9.96`.
-pub const ENGINE_NAME: &str = "Attic 9.96git";
+/// tagged release; a tagged release snapshot carries the plain `Attic 10.00beta`.
+pub const ENGINE_NAME: &str = "Attic 10.00betagit";
 pub const ENGINE_AUTHOR: &str = "Kei Ishida <ishida.kei@gmail.com>";
 
 /// The largest iterative-deepening depth a `go` ever requests: one below
@@ -837,7 +837,15 @@ impl<R: BufRead, W: Write + Send + 'static> UsiDriver<R, W> {
         };
 
         match outcome {
-            IsreadyOutcome::Ready => self.readyok(),
+            IsreadyOutcome::Ready => {
+                // The reference starts every initialised engine from the start
+                // position with no moves, so a `go` sent without a fresh
+                // `position` searches the start position, and stochastic
+                // pondering has no earlier move list to rewind.
+                self.pos = Position::startpos();
+                self.last_position = (PositionSfen::StartPos, Vec::new());
+                self.readyok()
+            }
             IsreadyOutcome::LoadFailed(reason) => {
                 // No `readyok` on a load failure, and a previously-loaded
                 // network is left untouched so a bad reload keeps a working net.
@@ -4352,6 +4360,37 @@ mod tests {
         std::fs::write(b.join("nn.bin"), zero_network_bytes()).expect("write b/nn.bin");
         assert!(isready(&mut driver), "and loads once the file is back");
         assert!(!driver.network_needs_reload);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A successful `isready` puts the engine back on the start position with
+    /// no moves; a failed one leaves the position alone.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn isready_resets_the_position_and_its_moves() {
+        let (root, a, _b) = two_eval_dirs("isready-position");
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut driver = UsiDriver::new(io::empty(), Arc::clone(&output));
+        exec(&mut driver, "setoption name Threads value 1");
+        exec(&mut driver, "position startpos moves 7g7f 3c3d");
+        let moved = driver.pos.clone();
+        assert_ne!(moved, Position::startpos());
+
+        exec(&mut driver, "isready");
+        assert!(shared_output(&output).contains("eval load failed"));
+        assert_eq!(driver.pos, moved, "a failed isready keeps the position");
+        assert_eq!(driver.last_position.1, ["7g7f", "3c3d"]);
+
+        exec(
+            &mut driver,
+            &format!("setoption name EvalDir value {}", a.display()),
+        );
+        output.lock().unwrap().clear();
+        exec(&mut driver, "isready");
+        assert!(shared_output(&output).contains("readyok\n"));
+        assert_eq!(driver.pos, Position::startpos());
+        assert!(matches!(driver.last_position.0, PositionSfen::StartPos));
+        assert!(driver.last_position.1.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

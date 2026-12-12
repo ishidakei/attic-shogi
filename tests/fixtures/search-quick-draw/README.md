@@ -19,7 +19,8 @@ Along `S*5c K5bx5c G*5b K5cx5b`, ply 4 repeats the root board with Black's hand
 strictly poorer. `ENABLE_QUICK_DRAW` (`Position::is_repetition` in `source/position.cpp`) has no
 `st->repetition < ply` root gate, so it adjudicates `REPETITION_INFERIOR`
 immediately; the non-QUICK_DRAW gate evaluates `4 < 4`, declines, and searches
-on. At depth 3 that is 6,015 nodes versus 6,049.
+on. With `FV_SCALE` 28 the two configurations first differ at depth 4 (5,473
+nodes against 5,474), and by much more at depth 8 (31,335 against 23,040).
 
 ## Schema
 
@@ -40,16 +41,17 @@ always carries:
 
 | Parameter | Value |
 |-----------|-------|
-| build | `tournament` (`cargo xtask build-reference`) — defines `FOR_TOURNAMENT` → `ENABLE_QUICK_DRAW` |
+| build | `tournament` (`cargo xtask build-reference`) — defines `FOR_TOURNAMENT` → `ENABLE_QUICK_DRAW=1`, `MAX_REPETITION_PLY=20` |
 | `Threads` | 1 |
 | `BookFile` | `no_book` |
 | `usinewgame` | sent before `position` |
 | `USI_Hash` | 256 (MiB), explicit |
 | `go depth` | 3 and 8 |
 
-Depth 3 is the shallowest depth that reaches the diverging line; depth 8 pins
-that the divergence stays closed once the transposition table and the history
-tables are warm.
+At depth 3 both configurations search the same tree, so that fixture pins the
+quick-draw build's result on a short search; depth 8 is where they differ, and
+it pins that the port takes the quick-draw line once the transposition table
+and the history tables are warm.
 
 ## Regenerating
 
