@@ -873,7 +873,12 @@ impl<R: BufRead, W: Write + Send + 'static> UsiDriver<R, W> {
     /// `Threads` and `USI_Hash` are only stored here; [`Self::handle_isready`]
     /// applies them, as the reference does, so a host setting both never
     /// briefly holds a table sized for the wrong thread layout.
+    ///
+    /// A running search is stopped and joined first, as in the reference, so
+    /// the option never changes under a search, and a `go infinite` is ended
+    /// rather than waited on.
     fn handle_setoption(&mut self, name: &str, value: &str) -> io::Result<()> {
+        self.finish_search_join();
         // The option store accepts any string, but mapping it to a `NumaConfig`
         // can fail loudly, and a successful set emits both info lines.
         if name.eq_ignore_ascii_case("NumaPolicy") {
@@ -1090,9 +1095,8 @@ impl<R: BufRead, W: Write + Send + 'static> UsiDriver<R, W> {
         stochastic_ponder_rewound: bool,
         start_time: Option<Instant>,
     ) -> Option<CoordinatorJob<W>> {
-        // The reference's mutable global `NNUE::FV_SCALE`. Written at the start
-        // of every search, so a `setoption` issued mid-search leaves the running
-        // search — which read the scale at its own start — unperturbed.
+        // The reference's mutable global `NNUE::FV_SCALE`, written at the start
+        // of every search.
         set_fv_scale(self.options.spin("FV_SCALE") as i32);
 
         // An explicit `go` token wins over the option. A seeded depth disables

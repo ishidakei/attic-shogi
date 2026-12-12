@@ -447,6 +447,56 @@ fn gameover_releases_infinite_search_and_a_fresh_go_works() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn setoption_during_go_infinite_stops_the_search_and_is_applied() {
+    let dir = TempDir::new("setoption-mid-search");
+    write_synthetic_nn_bin(dir.path());
+    let e = dir.path().to_str().unwrap();
+
+    let h = start_ready(e, &[]);
+    h.send("position startpos");
+    h.send("go infinite");
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert!(
+        !h.output().contains("bestmove"),
+        "no bestmove before the setoption:\n{}",
+        h.output()
+    );
+
+    h.send("setoption name MultiPV value 2");
+    assert!(
+        h.wait_until(30_000, |o| bestmove_lines(o).len() == 1),
+        "setoption must end the infinite search:\n{}",
+        h.output()
+    );
+    h.send("isready");
+    assert!(
+        h.wait_until(30_000, |o| o.matches("readyok").count() == 2),
+        "the session must answer isready after the setoption:\n{}",
+        h.output()
+    );
+    let before = h.output().len();
+
+    h.send("position startpos");
+    h.send("go depth 1");
+    assert!(
+        h.wait_until(30_000, |o| bestmove_lines(o).len() == 2),
+        "a go after the setoption must complete:\n{}",
+        h.output()
+    );
+    let out = h.quit_join();
+    assert_eq!(
+        bestmove_lines(&out).len(),
+        2,
+        "two bestmoves total in:\n{out}"
+    );
+    assert!(
+        out[before..].contains(" multipv 2 "),
+        "the MultiPV set mid-search must apply to the next search:\n{out}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn gameover_result_token_is_optional_and_ignored() {
     let dir = TempDir::new("gameover-bare");
     write_synthetic_nn_bin(dir.path());
