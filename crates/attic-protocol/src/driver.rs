@@ -1751,12 +1751,55 @@ fn build_position_from(sfen: &PositionSfen, moves: &[String]) -> Option<Position
     Some(pos)
 }
 
-/// Emit a bare `bestmove <mv>` for the resign / declaration-win short-circuits,
-/// which produce no `info` line. Best-effort: a broken pipe must not panic the
+/// Emit a bare `bestmove <mv>`. Best-effort: a broken pipe must not panic the
 /// coordinator.
 fn emit_bestmove<W: Write>(writer: &Arc<Mutex<W>>, mv: &str) {
     let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
     let _ = Formatter::new(&mut *guard).bestmove(mv);
+}
+
+/// What holds a skipped search's reply: `go ponder` until `ponderhit` or
+/// `stop`, `go infinite` until `stop`.
+struct SkipHold<'a> {
+    ponder: Option<&'a Arc<PonderSignal>>,
+    infinite: bool,
+    stop: &'a AtomicBool,
+    suppress_bestmove: &'a AtomicBool,
+}
+
+/// Reply to a root with no legal move (`resign`) or a declaration win (`win`,
+/// or the king move onto the try square), the way the reference replies on
+/// `search_skipped`: held like any other search under `go ponder` /
+/// `go infinite`, then one `info depth 0` line whose PV is the reply itself,
+/// then `bestmove`. The line's `time` is taken after the hold, as the
+/// reference takes it.
+fn emit_skipped_result<W: Write>(
+    writer: &Arc<Mutex<W>>,
+    token: &str,
+    score: Value,
+    tt: &TranspositionTable,
+    start_time: Instant,
+    hold: &SkipHold<'_>,
+) {
+    while !hold.stop.load(Ordering::Relaxed)
+        && (hold.ponder.is_some_and(|p| p.is_active()) || hold.infinite)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    if hold.suppress_bestmove.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let hashfull = tt.hashfull(0);
+    let time_ms = (start_time.elapsed().as_millis() as u64).max(1);
+    let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Formatter::new(&mut *guard);
+    let _ = f.info(&format!(
+        "depth 0 multipv 1 score {} nodes 0 nps 0 hashfull {hashfull} time {time_ms} pv {token}",
+        format_score(score),
+    ));
+    let _ = f.bestmove(token);
 }
 
 /// Emit one `info string <msg>` from the coordinator (best-effort).
@@ -2546,8 +2589,21 @@ fn run_coordinated<W: Write + Send + 'static>(job: CoordinatorJob<W>) -> Coordin
     // helper is dispatched, as `start_searching` exits before
     // `threads.start_searching()`.
     let root_moves = generate_root_moves(&pos, generate_all_legal_moves);
+    let skip_hold = SkipHold {
+        ponder: ponder.as_ref(),
+        infinite,
+        stop: &stop,
+        suppress_bestmove: &suppress_bestmove,
+    };
     if root_moves.is_empty() {
-        emit_bestmove(&writer, "resign");
+        emit_skipped_result(
+            &writer,
+            "resign",
+            NO_LEGAL_MOVE_SCORE,
+            &tt,
+            pv_config.start_time,
+            &skip_hold,
+        );
         return CoordinatedOutcome {
             histories,
             nodes: 0,
@@ -2559,11 +2615,19 @@ fn run_coordinated<W: Write + Send + 'static>(job: CoordinatorJob<W>) -> Coordin
     // token; `TryRule` yields the actual king move onto the try square, which
     // must be emitted verbatim so the host plays it.
     if let Some(mv) = declaration_win(&pos, &entering_king) {
-        if mv == Move::win() {
-            emit_bestmove(&writer, "win");
+        let token = if mv == Move::win() {
+            "win".to_string()
         } else {
-            emit_bestmove(&writer, &format_usi_move(mv));
-        }
+            format_usi_move(mv)
+        };
+        emit_skipped_result(
+            &writer,
+            &token,
+            DECLARATION_WIN_SCORE,
+            &tt,
+            pv_config.start_time,
+            &skip_hold,
+        );
         return CoordinatedOutcome {
             histories,
             nodes: 0,

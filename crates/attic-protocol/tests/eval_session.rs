@@ -326,8 +326,7 @@ const TRYABLE_SFEN: &str = "9/4K4/9/9/9/9/9/9/8k b - 1";
 #[test]
 #[cfg_attr(miri, ignore)]
 fn entering_king_default_declares_win_without_searching() {
-    // The declaration shortcut fires before any worker runs, so no search `info`
-    // line is emitted at all.
+    // The declaration shortcut fires before any worker runs.
     let dir = TempDir::new("ekr-default");
     write_synthetic_nn_bin(dir.path());
     let evaldir = dir.path().to_str().expect("utf-8 temp path");
@@ -345,9 +344,21 @@ fn entering_king_default_declares_win_without_searching() {
     let bestmoves = bestmove_lines(&out);
     assert_eq!(bestmoves.len(), 1, "expected one bestmove in:\n{out}");
     assert_eq!(bestmoves[0], "win", "default rule must declare in:\n{out}");
+    assert_declared_without_search(&out, "win");
+}
+
+/// A declaration runs no search: the only `info depth` line is the reply's
+/// own `depth 0`, `nodes 0` line, whose PV is the reply.
+fn assert_declared_without_search(out: &str, reply: &str) {
+    let infos: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("info depth "))
+        .collect();
+    assert_eq!(infos.len(), 1, "one info line in:\n{out}");
     assert!(
-        !out.lines().any(|l| l.starts_with("info depth ")),
-        "declaration shortcut must not run a search in:\n{out}"
+        infos[0].starts_with("info depth 0 multipv 1 score mate 1 nodes 0 nps 0 ")
+            && infos[0].ends_with(&format!(" pv {reply}")),
+        "the declaration must not run a search in:\n{out}"
     );
 }
 
@@ -419,10 +430,7 @@ fn entering_king_try_rule_declares_the_king_move() {
         .next()
         .expect("bestmove token");
     assert_eq!(best, "5b5a", "TryRule must play the king move in:\n{out}");
-    assert!(
-        !out.lines().any(|l| l.starts_with("info depth ")),
-        "the try declaration must not run a search in:\n{out}"
-    );
+    assert_declared_without_search(&out, "5b5a");
     let p = parse_sfen(TRYABLE_SFEN).expect("try-able SFEN");
     let parsed = parse_usi_move(best, &p).expect("well-formed USI move");
     assert!(
@@ -459,10 +467,7 @@ fn entering_king_rule_in_another_case_applies_the_rule() {
         .next()
         .expect("bestmove token");
     assert_eq!(best, "5b5a", "tryrule must play the king move in:\n{out}");
-    assert!(
-        !out.lines().any(|l| l.starts_with("info depth ")),
-        "the try declaration must not run a search in:\n{out}"
-    );
+    assert_declared_without_search(&out, "5b5a");
     assert!(
         !out.contains("combo value not found"),
         "tryrule must be accepted in:\n{out}"

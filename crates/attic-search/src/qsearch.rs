@@ -2219,9 +2219,8 @@ impl QSearch<'_> {
             } else {
                 PvBound::Exact
             };
-            // A previous score goes with its own PV; before the first
-            // iteration there is none yet.
-            let pv_moves = if use_previous_score && !rm.previous_pv.is_empty() {
+            // A previous score goes with its own PV.
+            let pv_moves = if use_previous_score {
                 &rm.previous_pv
             } else {
                 &rm.pv
@@ -6042,6 +6041,27 @@ mod tests {
 
         // At depth 1 an unscored non-first line is skipped.
         assert_eq!(q.build_pv_infos(&root, &rms, 1, 3, 0).len(), 2);
+    }
+
+    /// A line never searched reads its PV from `previous_pv`, which a fresh
+    /// root move already holds: the move alone, so a search stopped before
+    /// its first iteration still prints that move as the PV.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn unsearched_line_prints_its_move_from_the_previous_pv() {
+        let net = zero_net();
+        let table = fresh_tt();
+        let q = QSearch::new(&net, &table);
+        let root = pos("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1");
+        let mut rms = scored_lines([-VALUE_INFINITE; 3]);
+        assert_eq!(rms[0].previous_pv, vec![rms[0].mv]);
+        // A distinct current PV shows which of the two the line printed.
+        rms[0].pv = vec![rms[0].mv, rms[1].mv];
+
+        let infos = q.build_pv_infos(&root, &rms, 1, 1, 0);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].pv, vec![rms[0].mv]);
+        assert_eq!(infos[0].score, VALUE_DRAW);
     }
 
     #[test]

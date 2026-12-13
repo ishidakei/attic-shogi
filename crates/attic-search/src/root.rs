@@ -66,7 +66,9 @@ pub struct RootMove {
     pub inexact_upper: bool,
     /// Nodes spent searching this root move's subtree.
     pub effort: u64,
-    /// The previous iteration's `pv`, kept with [`Self::previous_score`].
+    /// The previous iteration's `pv`, kept with [`Self::previous_score`]. A
+    /// fresh root move holds the move alone here, as in `pv`, so a search
+    /// stopped before its first iteration still prints the move as its PV.
     pub previous_pv: Vec<Move>,
     /// Whether [`Self::previous_score`] was an exact score of a searched line.
     pub previous_score_exact: bool,
@@ -87,7 +89,7 @@ impl RootMove {
             inexact_lower: false,
             inexact_upper: false,
             effort: 0,
-            previous_pv: Vec::new(),
+            previous_pv: vec![m],
             previous_score_exact: false,
         }
     }
