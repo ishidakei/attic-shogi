@@ -2980,11 +2980,11 @@ impl QSearch<'_> {
                         self.stack[s].prior_nmp_fail_high += 1;
                         return null_value;
                     }
-                } else if null_value >= beta - 57 && depth >= 2 {
+                } else if null_value < beta && null_value >= beta - 57 && depth >= 2 {
                     // The pass only just failed low, so a real move likely holds
                     // beta: the rest of the node searches one ply shallower. An
                     // unproven winning null score, which the branch above does
-                    // not return, lands here too.
+                    // not return either, keeps the full depth.
                     depth -= 1;
                 }
             }

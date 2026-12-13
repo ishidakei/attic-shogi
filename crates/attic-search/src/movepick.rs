@@ -1129,6 +1129,87 @@ mod tests {
         assert_eq!(sorted_values(&[], 0), Vec::<i32>::new());
     }
 
+    /// The reference's SSE2/AVX2/NEON partial sort: up to 32 elements at or
+    /// above `limit` are gathered at the front, each displaced element moving to
+    /// the slot the gathered one left, then every gathered element is written to
+    /// the slot its rank gives (stable, descending). The insertion sort finishes
+    /// whatever lies past the 32nd gathered element.
+    fn rank_sort_model(a: &mut [ExtMove], limit: i32) {
+        if a.len() <= 1 {
+            return;
+        }
+        let mut gathered = Vec::new();
+        let mut p = 0;
+        while p < a.len() && gathered.len() < 32 {
+            let keep = a[p].value >= limit;
+            gathered.push(a[p]);
+            a[p] = a[if keep { gathered.len() - 1 } else { p }];
+            if !keep {
+                gathered.pop();
+            }
+            p += 1;
+        }
+        for (i, e) in gathered.iter().enumerate() {
+            let rank = gathered
+                .iter()
+                .enumerate()
+                .filter(|&(j, g)| g.value > e.value || (j < i && g.value == e.value))
+                .count();
+            a[rank] = *e;
+        }
+        let mut sorted_end = gathered.len();
+        for p in p..a.len() {
+            if a[p].value >= limit {
+                let tmp = a[p];
+                a[p] = a[sorted_end];
+                let mut q = sorted_end;
+                sorted_end += 1;
+                while q != 0 && a[q - 1].value < tmp.value {
+                    a[q] = a[q - 1];
+                    q -= 1;
+                }
+                a[q] = tmp;
+            }
+        }
+    }
+
+    /// The reference sorts with the gather-and-rank path above on its SSE2,
+    /// AVX2 and NEON builds and with an insertion sort elsewhere; both yield one
+    /// order, and this port's insertion sort yields the same order, tail
+    /// included. Ties are drawn from a small value range, and lengths run past
+    /// the 32 elements the gather holds.
+    #[test]
+    fn partial_sort_matches_the_gather_and_rank_order() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..2000 {
+            let len = (next() % 80) as usize;
+            let spread = [4, 50, 30_000][round % 3];
+            let a: Vec<ExtMove> = (0..len)
+                .map(|i| ExtMove {
+                    mv: Move::from_bits(i as u32 + 1),
+                    value: (next() % (2 * spread)) as i32 - spread as i32,
+                })
+                .collect();
+            let limit = match round % 4 {
+                0 => i32::MIN,
+                1 => 0,
+                2 => -(spread as i32) / 2,
+                _ => (next() % (2 * spread)) as i32 - spread as i32,
+            };
+            let mut ours = a.clone();
+            partial_insertion_sort(&mut ours, limit);
+            let mut model = a.clone();
+            rank_sort_model(&mut model, limit);
+            assert_eq!(ours, model, "len {len}, limit {limit}, input {a:?}");
+        }
+    }
+
     fn legal_moves(p: &Position) -> Vec<Move> {
         let mut v = Vec::new();
         p.generate_legal_all(&mut v);
