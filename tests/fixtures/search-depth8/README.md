@@ -6,7 +6,7 @@ Captured fixed-**depth-8** alpha-beta search ground truth for
 re-captured at `go depth 8` so the parity test exercises the regimes that only
 activate at depth ≥ 6 — chiefly the **singular-extension family** (its guard
 `!rootNode && depth >= 6 + ss->ttPv` firing directly at interior nodes: the
-singular search, multi-cut pruning, double/triple-margin extensions, and
+singular search, multi-cut pruning, single and double extensions, and
 negative extensions), internal iterative reduction (`depth >= 6`, including the
 `priorReduction <= 3` term), and the `depth > 4` disjunct of the non-PV early TT
 cutoff — and, via the cumulative node count, every depth-1..7 iteration

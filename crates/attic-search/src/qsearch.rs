@@ -3266,18 +3266,11 @@ impl QSearch<'_> {
                         - corr_val_adj
                         - 383 * self.histories.tt_move.get() / 32768
                         - (ply > self.root_depth) as i32 * 37;
-                    // This reads `ss->ttPv` **live**, after the re-entry: the
-                    // inner search failed low here, so it applied
-                    // `ss->ttPv |= (ss-1)->ttPv`. The guard and `singular_beta`
-                    // above ran before the re-entry and saw the original value.
-                    let triple_margin = 70 + 267 * pv_node as i32 - 198 * (!tt_capture) as i32
-                        + 79 * self.stack[s].tt_pv as i32
-                        - corr_val_adj
-                        - (ply > self.root_depth) as i32 * 42;
 
-                    extension = 1
-                        + (s_value < singular_beta - double_margin) as i32
-                        + (s_value < singular_beta - triple_margin) as i32;
+                    // The shogi build extends by at most two plies here: with
+                    // shogi's larger branching factor a third ply costs
+                    // strength (yaneurao/YaneuraOu#365).
+                    extension = 1 + (s_value < singular_beta - double_margin) as i32;
 
                     // The **node's** remaining depth, so the remaining moves' LMR
                     // and the final TT-store depth both observe this bump.

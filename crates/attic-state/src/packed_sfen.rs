@@ -8,7 +8,10 @@
 //! Bits are packed least-significant-first within each byte, bytes ascending:
 //! stream bit 0 is bit 0 (LSB) of `data[0]`. The trailing "piece box" pass —
 //! every piece neither on the board nor in a hand — pads the stream so that any
-//! position within the standard piece complement lands on exactly 256 bits.
+//! position within the standard piece complement and with both kings lands on
+//! exactly 256 bits. A position with one king or none (a mate problem, say)
+//! runs one bit longer per missing king, and the reference folds those bits
+//! into the king fields to keep 32 bytes.
 
 use crate::color::Color;
 use crate::piece::{Piece, PieceKind};
@@ -41,16 +44,24 @@ const HAND_ORDER: [PieceKind; 7] = [
 /// `Pawn..=Rook`. King is never boxed.
 const PIECE_BOX_START: [i32; 7] = [18, 4, 4, 4, 4, 2, 2];
 
-/// LSB-first bit writer over the fixed 32-byte buffer.
+/// Stream length of a position with both kings on the board.
+const FULL_BITS: usize = PACKED_SFEN_LEN * 8;
+
+/// A missing king's 7-bit square field holds `SQ_NB` in the stream.
+const NO_KING: u32 = Square::COUNT as u32;
+
+/// LSB-first bit writer. Each missing king adds one empty-square bit to the
+/// stream, so the buffer has room for two bits past the 256 of a two-king
+/// position; [`compact`] folds those back into the 32 bytes.
 struct BitWriter {
-    data: PackedSfen,
+    data: [u8; PACKED_SFEN_LEN + 1],
     cursor: usize,
 }
 
 impl BitWriter {
     fn new() -> Self {
         Self {
-            data: [0; PACKED_SFEN_LEN],
+            data: [0; PACKED_SFEN_LEN + 1],
             cursor: 0,
         }
     }
@@ -58,10 +69,10 @@ impl BitWriter {
     #[inline]
     fn write_one_bit(&mut self, b: bool) {
         let byte = self.cursor / 8;
-        // An over-populated (illegal) position runs past 256 bits; dropping the
-        // overflow keeps the encoder total, and its output is only meaningful
-        // for legal inputs anyway.
-        if b && byte < PACKED_SFEN_LEN {
+        // An over-populated (illegal) position runs past the buffer; dropping
+        // the overflow keeps the encoder total, and its output is only
+        // meaningful for legal inputs anyway.
+        if b && byte < self.data.len() {
             self.data[byte] |= 1 << (self.cursor & 7);
         }
         self.cursor += 1;
@@ -151,12 +162,16 @@ fn king_square(pos: &Position, color: Color) -> u32 {
             return sq.index() as u32;
         }
     }
-    Square::COUNT as u32
+    NO_KING
 }
 
 /// Pack a [`Position`] into its 32-byte [`PackedSfen`], bit-identical to the
 /// reference `Position::sfen_pack`.
 pub fn sfen_pack(pos: &Position) -> PackedSfen {
+    compact(&write_stream(pos))
+}
+
+fn write_stream(pos: &Position) -> BitWriter {
     let mut w = BitWriter::new();
 
     w.write_one_bit(pos.side_to_move() == Color::White);
@@ -194,12 +209,72 @@ pub fn sfen_pack(pos: &Position) -> PackedSfen {
             write_piece_box_piece(&mut w, kind);
         }
     }
+    w
+}
 
-    debug_assert_eq!(
-        w.cursor, 256,
-        "packed sfen must be exactly 256 bits for a legal position"
-    );
-    w.data
+fn bit(data: &[u8], n: usize) -> bool {
+    (data[n / 8] >> (n % 8)) & 1 != 0
+}
+
+fn set_bit(data: &mut [u8], n: usize, value: bool) {
+    let mask = 1u8 << (n % 8);
+    if value {
+        data[n / 8] |= mask;
+    } else {
+        data[n / 8] &= !mask;
+    }
+}
+
+fn king_field(data: &[u8], offset: usize) -> u32 {
+    (0..7).fold(0, |v, i| v | (u32::from(bit(data, offset + i)) << i))
+}
+
+fn set_king_field(data: &mut [u8], offset: usize, value: u32) {
+    for i in 0..7 {
+        set_bit(data, offset + i, (value >> i) & 1 != 0);
+    }
+}
+
+/// Fold the stream of a position with one or no king into 32 bytes, the
+/// reference packer's layout for such positions. Bit 0 holds the side to move
+/// in every case, and the board bits that do not fit go into the absent kings'
+/// fields:
+///
+/// - one king: the absent side's king field holds `81 + first board bit`;
+/// - no king: the black and white king fields hold `81 + first board bit` and
+///   `81 + second board bit`.
+///
+/// In both cases bits 15..256 carry the rest of the stream. A two-king stream
+/// is already 256 bits and is returned as it stands. A stream of any other
+/// length comes from an illegal position, for which the reference packer
+/// aborts; here its first 32 bytes are returned, keeping the encoder total.
+fn compact(w: &BitWriter) -> PackedSfen {
+    let stream = &w.data;
+    let mut out: PackedSfen = stream[..PACKED_SFEN_LEN]
+        .try_into()
+        .expect("buffer is longer than 32 bytes");
+    let black = king_field(stream, 1);
+    let white = king_field(stream, 8);
+    let missing = usize::from(black == NO_KING) + usize::from(white == NO_KING);
+    if missing == 0 || w.cursor != FULL_BITS + missing {
+        debug_assert_eq!(
+            w.cursor,
+            FULL_BITS + missing,
+            "packed sfen must be exactly 256 bits plus one per missing king for a legal position"
+        );
+        return out;
+    }
+    if missing == 1 {
+        let absent = if black == NO_KING { 1 } else { 8 };
+        set_king_field(&mut out, absent, NO_KING + u32::from(bit(stream, 15)));
+    } else {
+        set_king_field(&mut out, 1, NO_KING + u32::from(bit(stream, 15)));
+        set_king_field(&mut out, 8, NO_KING + u32::from(bit(stream, 16)));
+    }
+    for i in 0..FULL_BITS - 15 {
+        set_bit(&mut out, 15 + i, bit(stream, 15 + missing + i));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -296,6 +371,240 @@ mod tests {
             let pos = parse_sfen(sfen).unwrap();
             let packed = sfen_pack(&pos);
             assert_eq!(packed.len(), 32, "sfen {sfen}");
+        }
+    }
+
+    /// The boards of the reference's missing-king round-trip test.
+    const MISSING_KING_BOARDS: [&str; 7] = [
+        "4k4/9/4P4/9/9/9/9/9/9",
+        "9/9/4P4/9/9/9/9/9/4K4",
+        "9/9/4P4/9/9/9/9/9/9",
+        "8P/9/9/9/9/9/9/9/9",
+        "9/8P/9/9/9/9/9/9/9",
+        "8P/8P/9/9/9/9/9/9/9",
+        "8L/9/9/9/9/9/9/9/9",
+    ];
+
+    /// Undo [`compact`] the way the reference unpacker does: rebuild the
+    /// stream of `256 + missing` bits from the 32 bytes.
+    fn expand(packed: &PackedSfen) -> (Vec<u8>, usize) {
+        let black = king_field(packed, 1);
+        let white = king_field(packed, 8);
+        let missing = usize::from(black >= NO_KING) + usize::from(white >= NO_KING);
+        let mut stream = vec![0u8; PACKED_SFEN_LEN + 1];
+        stream[..PACKED_SFEN_LEN].copy_from_slice(packed);
+        for i in (0..FULL_BITS - 15).rev() {
+            let b = bit(packed, 15 + i);
+            set_bit(&mut stream, 15 + missing + i, b);
+        }
+        match missing {
+            1 => set_bit(&mut stream, 15, black.max(white) - NO_KING != 0),
+            2 => {
+                set_bit(&mut stream, 15, black - NO_KING != 0);
+                set_bit(&mut stream, 16, white - NO_KING != 0);
+            }
+            _ => {}
+        }
+        if black >= NO_KING {
+            set_king_field(&mut stream, 1, NO_KING);
+        }
+        if white >= NO_KING {
+            set_king_field(&mut stream, 8, NO_KING);
+        }
+        (stream, FULL_BITS + missing)
+    }
+
+    #[test]
+    fn missing_kings_fold_into_32_bytes_and_expand_back_to_the_stream() {
+        for board in MISSING_KING_BOARDS {
+            for turn in ["b", "w"] {
+                let sfen = format!("{board} {turn} - 1");
+                let pos = parse_sfen(&sfen).unwrap();
+                let w = write_stream(&pos);
+                let packed = sfen_pack(&pos);
+                let (stream, len) = expand(&packed);
+                assert_eq!(len, w.cursor, "stream length of {sfen}");
+                for n in 0..len {
+                    assert_eq!(bit(&stream, n), bit(&w.data, n), "bit {n} of {sfen}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_king_keeps_the_side_to_move_in_bit_zero_and_the_first_board_bit_in_the_absent_field() {
+        // The absent side, the first board bit (a pawn on 1a or not) and the
+        // side to move vary independently, so a field that mixed any two of
+        // them up would fail one of the eight cases.
+        for (absent_offset, king) in [(1, "4k4"), (8, "4K4")] {
+            for first_bit in [0u32, 1] {
+                for (turn, stm) in [("b", 0u8), ("w", 1)] {
+                    let top = if first_bit == 1 { "8P" } else { "9" };
+                    let sfen = format!("{top}/9/9/9/{king}/9/9/9/9 {turn} - 1");
+                    let packed = sfen_pack(&parse_sfen(&sfen).unwrap());
+                    assert_eq!(packed[0] & 1, stm, "side to move of {sfen}");
+                    assert_eq!(
+                        king_field(&packed, absent_offset),
+                        NO_KING + first_bit,
+                        "absent king field of {sfen}"
+                    );
+                    let present = if absent_offset == 1 { 8 } else { 1 };
+                    assert_eq!(king_field(&packed, present), 40, "king on 5e in {sfen}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_kings_put_the_first_two_board_bits_in_the_king_fields() {
+        // The reference's own check: every combination of the first two board
+        // bits shows up as `81 + bit` in the two king fields.
+        let cases = [
+            ("9/9/9/9/9/9/9/9/9", (0, 0)),
+            ("9/8P/9/9/9/9/9/9/9", (0, 1)),
+            ("8P/9/9/9/9/9/9/9/9", (1, 0)),
+            ("8L/9/9/9/9/9/9/9/9", (1, 1)),
+        ];
+        for (board, (first, second)) in cases {
+            let pos = parse_sfen(&format!("{board} b - 1")).unwrap();
+            let packed = sfen_pack(&pos);
+            assert_eq!(u32::from(packed[0] >> 1), 81 + first, "{board}");
+            assert_eq!(u32::from(packed[1] & 127), 81 + second, "{board}");
+            assert_eq!(packed[0] & 1, 0, "side to move stays in bit 0");
+        }
+    }
+
+    /// Keys of positions with one king or none: with one king, each absent side
+    /// with both sides to move and the first board square empty and occupied,
+    /// plus one position per absent side with every other piece in hand; with
+    /// no king, all four combinations of the first two board bits and one
+    /// position with White to move. A `.ybb` book indexed by these bytes was
+    /// loaded into the reference engine, with its flipped-position fallback
+    /// off, and the engine, which packs its query with its own encoder,
+    /// returned the stored book move for every one; a single differing bit
+    /// would have missed.
+    #[test]
+    fn missing_king_keys_match_the_reference_book_probe() {
+        let cases: [(&str, [u8; 32]); 15] = [
+            (
+                "9/4g4/9/9/4k4/9/9/4G4/9 b - 1",
+                [
+                    162, 40, 0, 0, 0, 0, 120, 225, 1, 0, 0, 0, 0, 146, 36, 73, 146, 36, 73, 82, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "9/4g4/9/9/4k4/9/9/4G4/9 w - 1",
+                [
+                    163, 40, 0, 0, 0, 0, 120, 225, 1, 0, 0, 0, 0, 146, 36, 73, 146, 36, 73, 82, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "8l/4g4/9/9/4k4/9/9/4G4/9 b - 1",
+                [
+                    164, 168, 8, 0, 0, 0, 0, 47, 60, 0, 0, 0, 0, 64, 146, 36, 73, 146, 36, 73, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "8l/4g4/9/9/4k4/9/9/4G4/9 w - 1",
+                [
+                    165, 168, 8, 0, 0, 0, 0, 47, 60, 0, 0, 0, 0, 64, 146, 36, 73, 146, 36, 73, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "9/4g4/9/9/4K4/9/9/4G4/9 b - 1",
+                [
+                    80, 81, 0, 0, 0, 0, 120, 225, 1, 0, 0, 0, 0, 146, 36, 73, 146, 36, 73, 82, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "9/4g4/9/9/4K4/9/9/4G4/9 w - 1",
+                [
+                    81, 81, 0, 0, 0, 0, 120, 225, 1, 0, 0, 0, 0, 146, 36, 73, 146, 36, 73, 82, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "8l/4g4/9/9/4K4/9/9/4G4/9 b - 1",
+                [
+                    80, 210, 8, 0, 0, 0, 0, 47, 60, 0, 0, 0, 0, 64, 146, 36, 73, 146, 36, 73, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "8l/4g4/9/9/4K4/9/9/4G4/9 w - 1",
+                [
+                    81, 210, 8, 0, 0, 0, 0, 47, 60, 0, 0, 0, 0, 64, 146, 36, 73, 146, 36, 73, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "4k4/9/4P4/9/9/9/9/9/9 b G2r2b3g4s4n4l17p 1",
+                [
+                    162, 36, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 14, 73, 146, 36, 73, 146, 36, 99, 140,
+                    177, 214, 90, 231, 156, 243, 222, 251, 124, 126, 191,
+                ],
+            ),
+            (
+                "9/9/9/9/9/9/4p4/9/4K4 w g2R2B3G4S4N4L17P 1",
+                [
+                    89, 81, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 66, 8, 165, 148,
+                    50, 198, 24, 231, 156, 199, 227, 243, 185,
+                ],
+            ),
+            (
+                "9/4g4/9/9/9/9/9/4G4/9 b - 1",
+                [
+                    162, 81, 0, 0, 0, 0, 188, 224, 1, 0, 0, 0, 0, 146, 36, 73, 146, 36, 73, 82, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "9/8l/4g4/9/9/9/9/4G4/9 b - 1",
+                [
+                    162, 210, 8, 0, 0, 0, 0, 47, 60, 0, 0, 0, 0, 64, 146, 36, 73, 146, 36, 73, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "8l/4g4/9/9/9/9/9/4G4/9 b - 1",
+                [
+                    164, 82, 4, 0, 0, 0, 128, 23, 60, 0, 0, 0, 0, 64, 146, 36, 73, 146, 36, 73, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "8l/8p/4g4/9/9/9/9/4G4/9 b - 1",
+                [
+                    164, 82, 76, 0, 0, 0, 0, 120, 225, 1, 0, 0, 0, 0, 146, 36, 73, 146, 36, 73, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+            (
+                "8l/8p/4g4/9/9/9/9/4G4/9 w - 1",
+                [
+                    165, 82, 76, 0, 0, 0, 0, 120, 225, 1, 0, 0, 0, 0, 146, 36, 73, 146, 36, 73, 74,
+                    41, 181, 214, 218, 90, 107, 237, 253, 122, 253, 126,
+                ],
+            ),
+        ];
+        for (sfen, expected) in cases {
+            assert_eq!(sfen_pack(&parse_sfen(sfen).unwrap()), expected, "{sfen}");
+        }
+    }
+
+    #[test]
+    fn one_king_with_every_other_piece_in_hand_packs_into_32_bytes() {
+        let pos = parse_sfen("4k4/9/4P4/9/9/9/9/9/9 b G2r2b3g4s4n4l17p 1").unwrap();
+        let w = write_stream(&pos);
+        assert_eq!(w.cursor, FULL_BITS + 1);
+        let (stream, len) = expand(&sfen_pack(&pos));
+        for n in 0..len {
+            assert_eq!(bit(&stream, n), bit(&w.data, n), "bit {n}");
         }
     }
 }

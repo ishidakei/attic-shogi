@@ -2,7 +2,7 @@
   "sfen": "4k4/9/4r4/9/9/9/4K3B/9/9 b RG2gs2n3p 1",
   "depth": 8,
   "bestmove": "1g5c+",
-  "score": { "cp": 3180 },
-  "nodes": 2175,
-  "pv": ["1g5c+", "N*6e", "5g5f", "G*5g", "5f6e", "P*6d", "5c6d"]
+  "score": { "cp": 3206 },
+  "nodes": 1537,
+  "pv": ["1g5c+", "N*6e", "5g5f", "G*4f", "5f6e", "S*5f", "6e7e"]
 }

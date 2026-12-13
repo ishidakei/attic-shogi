@@ -19,8 +19,8 @@ Along `S*5c K5bx5c G*5b K5cx5b`, ply 4 repeats the root board with Black's hand
 strictly poorer. `ENABLE_QUICK_DRAW` (`Position::is_repetition` in `source/position.cpp`) has no
 `st->repetition < ply` root gate, so it adjudicates `REPETITION_INFERIOR`
 immediately; the non-QUICK_DRAW gate evaluates `4 < 4`, declines, and searches
-on. With `FV_SCALE` 28 the two configurations first differ at depth 4 (5,473
-nodes against 5,474), and by much more at depth 8 (31,335 against 23,040).
+on. With `FV_SCALE` 28 the two configurations first differ at depth 4 (5,472
+nodes against 5,473), and by much more at depth 8 (19,655 against 21,882).
 
 ## Schema
 

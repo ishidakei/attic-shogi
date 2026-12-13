@@ -3,8 +3,8 @@
   "depth": 8,
   "hash_mb": 256,
   "fv_scale": 28,
-  "bestmove": "N*4d",
-  "score": { "cp": -655 },
-  "nodes": 31335,
-  "pv": ["N*4d", "5b5c", "S*4b", "2d4b", "6f5g", "G*7i", "6i5h"]
+  "bestmove": "6f5g",
+  "score": { "cp": -303 },
+  "nodes": 19655,
+  "pv": ["6f5g", "G*7i", "6i7i", "2i5i+", "L*6i"]
 }
