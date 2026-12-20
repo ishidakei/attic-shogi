@@ -20,7 +20,7 @@ strictly poorer. `ENABLE_QUICK_DRAW` (`Position::is_repetition` in `source/posit
 `st->repetition < ply` root gate, so it adjudicates `REPETITION_INFERIOR`
 immediately; the non-QUICK_DRAW gate evaluates `4 < 4`, declines, and searches
 on. With `FV_SCALE` 28 the two configurations first differ at depth 4 (5,472
-nodes against 5,473), and by much more at depth 8 (19,655 against 21,882).
+nodes against 5,473), and by more at depth 8 (19,720 against 19,461).
 
 ## Schema
 

@@ -392,6 +392,47 @@ fn penalize_lowers_the_stored_depth_and_floors_at_unoccupied() {
     assert_eq!(data.depth, DEPTH_NONE);
 }
 
+/// An entry penalised down to unoccupied keeps its tag and its other fields
+/// in the table. A probe that matches that tag is a miss and returns the empty
+/// record, not those fields, and the writer it returns still stores into the
+/// entry.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn miss_on_an_unoccupied_matching_entry_returns_the_empty_record() {
+    let mut tt = TranspositionTable::new();
+    tt.resize(1);
+    let k = on_side(key(712, 0x79), 0);
+    store(&mut tt, k, 0, 123, true, Bound::Exact, 8, 0x0457, 45);
+    let (found, _, w) = tt.probe(k, any);
+    assert!(found);
+    w.penalize(255);
+
+    let (found, data, w) = tt.probe(k, any);
+    assert!(!found);
+    assert_eq!(data, miss_sentinel(), "no field of the old entry may show");
+    let (found, data, slot) = tt.locate(k, any);
+    assert!(!found);
+    assert_eq!(data, TTData::none());
+
+    w.write(k, 100, false, Bound::Lower, 8, 0x0458, 20, tt.generation());
+    let (found, data, _) = tt.probe(k, any);
+    assert!(found, "the writer returned with the miss must be usable");
+    assert_eq!(data.value, 100);
+    assert_eq!(data.move16, 0x0458);
+    assert_eq!(data.eval, 20);
+    assert_eq!(data.depth, 8);
+    assert_eq!(data.bound, Bound::Lower);
+    assert!(!data.is_pv);
+
+    // The slot from `locate` names the same entry.
+    tt.penalize_at(slot, 255);
+    assert!(!tt.probe(k, any).0);
+    tt.write_at(slot, k, -7, true, Bound::Upper, 3, 0, -9, tt.generation());
+    let (found, data, _) = tt.probe(k, any);
+    assert!(found);
+    assert_eq!((data.value, data.eval, data.depth), (-7, -9, 3));
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn resize_sizes_by_formula_and_clears() {

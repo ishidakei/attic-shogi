@@ -24,8 +24,13 @@ game, and are given as the starting position plus the moves played.
 
 | Fixture | Depth | Reference result | With the one-ply reduction after a winning value |
 |---------|-------|------------------|--------------------------------------------------|
-| `game-ply74-depth15.json` | 15 | S*6b / cp -4512 / 259,294 nodes | 259,292 nodes |
-| `game-ply75-depth16.json` | 16 | 7c8b / cp 5290 / 317,999 nodes | 310,141 nodes |
+| `game-ply74-depth15.json` | 15 | S*6b / cp -4666 / 399,186 nodes | 399,186 nodes |
+| `game-ply75-depth16.json` | 16 | 7c8b / cp 6147 / 540,790 nodes | 7c8b / cp 5954 / 558,223 nodes |
+
+The ply-74 search reaches a winning null value once, at a node where searching
+the rest one ply shallower changes no count, so only the ply-75 fixture tells
+the two behaviours apart. The ply-74 fixture is kept as a search through the
+same state.
 
 ## Schema
 

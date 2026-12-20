@@ -16,8 +16,8 @@
 //! gate, so a recurrence landing exactly *on* the search root still counts. The
 //! non-QUICK_DRAW gate evaluates `4 < 4` and searches on. The two
 //! configurations first differ at depth 4, by one node, and the difference
-//! cascades through the transposition table from there: 19,655 nodes against
-//! 21,882 at depth 8.
+//! cascades through the transposition table from there: 19,720 nodes against
+//! 19,461 at depth 8.
 //!
 //! Both fixtures were captured from the **tournament** reference build
 //! (`cargo xtask build-reference`) with Threads=1, no book, `usinewgame` before

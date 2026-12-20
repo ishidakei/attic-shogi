@@ -4,7 +4,7 @@
   "depth": 15,
   "hash_mb": 64,
   "bestmove": "S*6b",
-  "score": { "cp": -4512 },
-  "nodes": 259294,
-  "pv": ["S*6b", "7c8c", "G*7c", "8c9c", "R*8c", "7b8c", "7c8c", "9c8c", "6b7c+", "8c7c", "S*6d", "6c6d"]
+  "score": { "cp": -4666 },
+  "nodes": 399186,
+  "pv": ["S*6b", "7c8b", "G*7c", "8b9c", "R*8c", "7b8c", "7c8c", "9c8c", "6b7c+", "8c7c", "S*6d", "6c6d"]
 }

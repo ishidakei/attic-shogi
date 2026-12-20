@@ -12,9 +12,10 @@
 //! deep enough for the pass to be followed by a real search, with a mate the
 //! opponent cannot stop even with a free move, and a window that is not
 //! already a mate score. Both positions here come from engine self-play, deep
-//! in a decisive game. Reducing after a winning null value moves the node count
-//! of both: 259,292 instead of 259,294 at depth 15, and 310,141 instead of
-//! 317,999 at depth 16.
+//! in a decisive game. Reducing after a winning null value moves the depth-16
+//! search to 558,223 nodes instead of 540,790, with another score. The depth-15
+//! search reaches a winning null value only at a node where the shallower
+//! search changes no count.
 //!
 //! The fixtures were captured from the **tournament** reference build
 //! (`cargo xtask build-reference`) with Threads=1, no book, `usinewgame` before

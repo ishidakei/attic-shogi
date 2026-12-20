@@ -44,7 +44,7 @@ use attic_eval::{Accumulator, FinnyCache, MoveDelta, NnueNetwork, evaluate_with}
 use attic_state::{
     Color, LazyThreats, Move, Piece, PieceKind, Position, RepetitionState, piece_value,
 };
-use attic_storage::{Bound, TranspositionTable, TtSlot, Value};
+use attic_storage::{Bound, TTData, TranspositionTable, TtSlot, Value};
 
 use crate::history::{ContinuationCorrectionHistory, ContinuationHistory, CorrChannel};
 use crate::movepick::MovePicker;
@@ -116,6 +116,38 @@ fn is_loss(v: Value) -> bool {
 /// `is_decisive(v)`.
 fn is_decisive(v: Value) -> bool {
     is_win(v) || is_loss(v)
+}
+
+/// The sum of the previous ply's and this ply's static evaluation, the measure
+/// of how much the side that just moved lost by it. It is 0 when either value
+/// is missing: a node in check takes its static evaluation from two plies up,
+/// which before the root is `VALUE_NONE`.
+fn static_eval_diff(prev: Value, cur: Value) -> Value {
+    if is_valid(prev) && is_valid(cur) {
+        prev + cur
+    } else {
+        0
+    }
+}
+
+/// The hindsight depth adjustment from the previous ply's reduction. Returns
+/// `opponent_worsening` and the adjusted depth.
+fn hindsight_depth(prior_reduction: i32, depth: i32, static_eval_diff: Value) -> (bool, i32) {
+    let opponent_worsening = static_eval_diff > 0;
+    let mut depth = depth;
+    if prior_reduction >= 3 && !opponent_worsening {
+        depth += 1;
+    }
+    if prior_reduction >= 2 && depth >= 2 && static_eval_diff > 166 {
+        depth -= 1;
+    }
+    (opponent_worsening, depth)
+}
+
+/// The Q8 bonus the previous ply's quiet move takes from the evaluation
+/// difference, before its scaling to the main and pawn histories.
+fn eval_diff_bonus_q8(static_eval_diff: Value) -> i32 {
+    (-static_eval_diff * 256).clamp(-48896, 45312) + 15360
 }
 
 /// `value_to_tt(v, ply)`: shift a mate score away from the root before storing.
@@ -1267,23 +1299,16 @@ impl<'a> QSearch<'a> {
         let pos_key = pos.key();
         // Captured once, as the reference's `ttWriter` is; every write below
         // targets this exact slot.
-        let (found, tt_data, tt_slot) = self.tt.locate(pos_key, |m| pos.to_move(m).is_some());
-        // `if constexpr (!ReadTT) ttHit = false;`.
+        let (found, mut tt_data, tt_slot) = self.tt.locate(pos_key, |m| pos.to_move(m).is_some());
+        // A search that does not read the table sees a miss, with the empty
+        // record a miss returns; the slot is still written.
         let mut tt_hit = found && self.read_tt;
-        // `ttData.move = ttHit ? to_move(ttData.move) : Move::none();`. The
-        // widening is O(1); the MovePicker's TT stage re-validates.
-        let mut tt_move = if tt_hit {
-            pos.to_move(tt_data.move16)
-        } else {
-            None
-        };
-        // `ttData.value = ttHit ? value_from_tt(...) : VALUE_NONE;`.
-        let mut tt_value = if tt_hit {
-            value_from_tt(tt_data.value, ply)
-        } else {
-            VALUE_NONE
-        };
-        let mut pv_hit = tt_hit && tt_data.is_pv;
+        if !self.read_tt {
+            tt_data = TTData::none();
+        }
+        // The widening is O(1); the MovePicker's TT stage re-validates.
+        let mut tt_move = pos.to_move(tt_data.move16);
+        let mut tt_value = value_from_tt(tt_data.value, ply);
 
         // Non-PV early TT cutoff. A stored declaration win returns here
         // without being re-verified.
@@ -1304,7 +1329,7 @@ impl<'a> QSearch<'a> {
                     tt_slot,
                     pos_key,
                     value_to_tt(value, ply),
-                    pv_hit,
+                    tt_data.is_pv,
                     Bound::Exact,
                     DEPTH_QS,
                     move16_of(Move::win()),
@@ -1316,8 +1341,9 @@ impl<'a> QSearch<'a> {
             if tt_move.is_some() {
                 tt_move = None;
                 tt_value = VALUE_NONE;
+                tt_data.eval = VALUE_NONE;
+                tt_data.is_pv = false;
                 tt_hit = false;
-                pv_hit = false;
             }
         }
 
@@ -1375,7 +1401,7 @@ impl<'a> QSearch<'a> {
                         tt_slot,
                         pos_key,
                         value_to_tt(best_value, ply),
-                        pv_hit,
+                        tt_data.is_pv,
                         Bound::Exact,
                         DEPTH_QS,
                         move16_of(mate_move),
@@ -1540,7 +1566,7 @@ impl<'a> QSearch<'a> {
             tt_slot,
             pos_key,
             value_to_tt(best_value, ply),
-            pv_hit,
+            tt_data.is_pv,
             if best_value >= beta {
                 Bound::Lower
             } else {
@@ -2629,19 +2655,15 @@ impl QSearch<'_> {
         // At the root the current PV line's move is treated as the TT move
         // whatever the probe returned, while `tt_data`'s other fields are still
         // consumed as usual.
+        // A miss returns the empty record, so its fields are read as they are.
+        let mut tt_data = tt_data;
         let mut tt_move = if let Some(rms) = root_moves.as_deref() {
             Some(rms[self.pv_idx].pv[0])
-        } else if tt_hit {
+        } else {
             // The MovePicker's TT stage re-validates this.
             pos.to_move(tt_data.move16)
-        } else {
-            None
         };
-        let mut tt_value = if tt_hit {
-            value_from_tt(tt_data.value, ply)
-        } else {
-            VALUE_NONE
-        };
+        let mut tt_value = value_from_tt(tt_data.value, ply);
         // A stored declaration win is re-verified rather than handed on as a
         // move. If it no longer holds, the entry is a miss; its depth and bound
         // stay readable, as they do in the reference.
@@ -2654,11 +2676,13 @@ impl QSearch<'_> {
             }
             tt_move = None;
             tt_value = VALUE_NONE;
+            tt_data.eval = VALUE_NONE;
+            tt_data.is_pv = false;
             tt_hit = false;
             self.stack[s].tt_hit = false;
         }
         if !excluded_move.is_ok() {
-            self.stack[s].tt_pv = pv_node || (tt_hit && tt_data.is_pv);
+            self.stack[s].tt_pv = pv_node || tt_data.is_pv;
         }
         // A snapshot for the pre-move-loop readers, refreshed after Step 9's
         // verification search, which can flip the live field. **Never read past
@@ -2768,16 +2792,10 @@ impl QSearch<'_> {
             self.stack[s].static_eval = static_eval;
         }
 
+        let eval_diff = static_eval_diff(self.stack[s - 1].static_eval, static_eval);
         improving = static_eval > self.stack[s - 2].static_eval;
-        let opponent_worsening = static_eval > -self.stack[s - 1].static_eval;
-
-        // Hindsight depth adjustment.
-        if prior_reduction >= 3 && !opponent_worsening {
-            depth += 1;
-        }
-        if prior_reduction >= 2 && depth >= 2 && static_eval + self.stack[s - 1].static_eval > 166 {
-            depth -= 1;
-        }
+        let opponent_worsening;
+        (opponent_worsening, depth) = hindsight_depth(prior_reduction, depth, eval_diff);
 
         // -----------------------------------------------------------------
         // Non-PV early TT cutoff, in check too. It runs after the hindsight
@@ -2857,9 +2875,7 @@ impl QSearch<'_> {
                 && !self.stack[s - 1].in_check
                 && !prior_capture
             {
-                let eval_diff_q8 = (-(self.stack[s - 1].static_eval + static_eval) * 256)
-                    .clamp(-48896, 45312)
-                    + 15360;
+                let eval_diff_q8 = eval_diff_bonus_q8(eval_diff);
                 self.histories.main.update(
                     us.flip(),
                     self.stack[s - 1].current_move,
@@ -3778,6 +3794,45 @@ mod tests {
     fn real_nn_bin() -> std::path::PathBuf {
         let crate_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         crate_dir.join("../../eval/nn.bin")
+    }
+
+    /// With either static evaluation missing, the sum is 0 rather than a sum
+    /// that carries `VALUE_NONE` as a number.
+    #[test]
+    fn static_eval_diff_is_zero_when_either_value_is_missing() {
+        assert_eq!(static_eval_diff(VALUE_NONE, 100), 0);
+        assert_eq!(static_eval_diff(-100, VALUE_NONE), 0);
+        assert_eq!(static_eval_diff(VALUE_NONE, VALUE_NONE), 0);
+        assert_eq!(static_eval_diff(-80, 300), 220);
+        assert_eq!(static_eval_diff(150, -300), -150);
+    }
+
+    /// The three readers of the sum, each with one value missing: the
+    /// opponent-worsening flag, the depth decrease after a prior reduction, and
+    /// the evaluation-difference history bonus all see 0.
+    #[test]
+    fn a_missing_static_eval_reaches_every_use_as_zero() {
+        // A node in check two plies below the root: its static evaluation is
+        // the pre-root cell's `VALUE_NONE`, while its parent's is real.
+        let diff = static_eval_diff(-120, VALUE_NONE);
+        // Not worsening, so a prior reduction of 3 deepens by one; and no
+        // decrease, which a sum above 166 would trigger.
+        assert_eq!(hindsight_depth(3, 6, diff), (false, 7));
+        assert_eq!(hindsight_depth(2, 6, diff), (false, 6));
+        // The bonus is the one for an unchanged evaluation.
+        assert_eq!(eval_diff_bonus_q8(diff), 15360);
+
+        // The parent's evaluation missing, this node's real.
+        let diff = static_eval_diff(VALUE_NONE, 40);
+        assert_eq!(hindsight_depth(3, 6, diff), (false, 7));
+        assert_eq!(hindsight_depth(2, 6, diff), (false, 6));
+        assert_eq!(eval_diff_bonus_q8(diff), 15360);
+
+        // For contrast, real values summing above 166: worsening, no deepening,
+        // one ply shallower, and the lowest bonus.
+        let diff = static_eval_diff(-100, 300);
+        assert_eq!(hindsight_depth(3, 6, diff), (true, 5));
+        assert_eq!(eval_diff_bonus_q8(diff), -48896 + 15360);
     }
 
     /// A search with the accumulator self-check armed, so that
@@ -5344,23 +5399,24 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn futility_boundary_returns_the_weighted_beta_eval_mean() {
         let net = zero_net();
-        // At depth 1 on a TT miss the multiplier is `min(45 + 4, 87) - 20 = 29`
-        // and the margin `29 - 316 * 29 / 1024 = 21` (the opponent is
-        // "worsening" against the sentinel eval), so with `eval == -1` futility
-        // fires at `beta <= -22` and returns `(702*beta + 322*eval)/1024`.
+        // At depth 1 on a TT miss the multiplier is `min(45 + 4, 87) - 20 = 29`.
+        // The cell before the root holds no static evaluation, so the
+        // evaluation difference is 0, the opponent is not "worsening", and the
+        // margin is the full 29. With `eval == -1` futility fires at
+        // `beta <= -30` and returns `(702*beta + 322*eval)/1024`.
         let tt = fresh_tt();
         let (v, n) = {
             let mut q = QSearch::new(&net, &tt);
-            let v = q.run_search(&mut pos(TWO_KINGS), -23, -22, 1, false, false);
+            let v = q.run_search(&mut pos(TWO_KINGS), -31, -30, 1, false, false);
             (v, q.nodes)
         };
-        assert_eq!(v, (702 * -22 - 322) / 1024); // -15
+        assert_eq!(v, (702 * -30 - 322) / 1024); // -20
         assert_eq!(n, 0, "futility returns before any do_move");
 
         let tt2 = fresh_tt();
         let n2 = {
             let mut q = QSearch::new(&net, &tt2);
-            q.run_search(&mut pos(TWO_KINGS), -22, -21, 1, false, false);
+            q.run_search(&mut pos(TWO_KINGS), -30, -29, 1, false, false);
             q.nodes
         };
         assert!(n2 > 0, "at the boundary futility must not fire");

@@ -135,9 +135,10 @@ pub struct TTData {
 }
 
 impl TTData {
-    /// The miss sentinel a failed [`TranspositionTable::probe`] returns.
+    /// The empty record every miss of [`TranspositionTable::probe`] returns: no
+    /// move, no value, no evaluation, no depth, no bound, not PV.
     #[inline]
-    fn none() -> TTData {
+    pub fn none() -> TTData {
         TTData {
             move16: 0,
             value: VALUE_NONE,
@@ -583,10 +584,10 @@ impl TranspositionTable {
     /// Returns `(found, data, writer)`:
     /// - `found` is `true` when a matching, occupied entry exists (possibly a
     ///   21-bit tag collision);
-    /// - `data` is a copy of that entry's payload, or [`TTData::none`] on a
-    ///   miss;
-    /// - `writer` targets the matching entry on a hit, or the least-valuable
-    ///   entry to replace on a miss.
+    /// - `data` is a copy of that entry's payload, or [`TTData::none`] on any
+    ///   miss, including a tag match over an unoccupied entry;
+    /// - `writer` targets the entry whose tag matched, occupied or not, or the
+    ///   least-valuable entry to replace when no tag matched.
     ///
     /// Panics if the table has not been sized (`clusterCount == 0`).
     pub fn probe(&self, key: u64, rebuilds: impl Fn(u16) -> bool) -> (bool, TTData, TTWriter<'_>) {
@@ -630,14 +631,18 @@ impl TranspositionTable {
             if data.move16 != 0 && !rebuilds(data.move16) {
                 continue;
             }
-            return (
-                entry.is_occupied(),
-                data,
-                TtSlot {
-                    cluster: ci,
-                    entry: i,
-                },
-            );
+            let slot = TtSlot {
+                cluster: ci,
+                entry: i,
+            };
+            // A matching tag over an unoccupied entry (a zeroed entry whose tag
+            // happens to match, or one penalised down to depth zero) can still
+            // hold old fields. A miss never exposes them.
+            return if entry.is_occupied() {
+                (true, data, slot)
+            } else {
+                (false, TTData::none(), slot)
+            };
         }
 
         let mut replace = 0;

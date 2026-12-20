@@ -108,8 +108,8 @@ fn nodes_1m_bench_stops_where_the_reference_does() {
     assert_bench(
         "nodes_1m_bench_stops_where_the_reference_does",
         "bench 1024 1 1000000 default nodes",
-        &[1_000_579, 1_000_545, 1_000_668, 1_000_339],
-        4_002_131,
+        &[1_000_579, 1_000_058, 1_000_408, 1_000_090],
+        4_001_135,
     );
 }
 
@@ -120,8 +120,8 @@ fn nodes_100k_bench_stops_where_the_reference_does() {
     assert_bench(
         "nodes_100k_bench_stops_where_the_reference_does",
         "bench 1024 1 100000 default nodes",
-        &[100_099, 100_081, 100_109, 100_020],
-        400_309,
+        &[100_099, 100_046, 100_037, 100_115],
+        400_297,
     );
 }
 
@@ -134,7 +134,7 @@ fn depth_8_bench_matches_the_reference() {
     ) else {
         return;
     };
-    assert_eq!(run.total, 30_632);
+    assert_eq!(run.total, 30_843);
 }
 
 #[test]
@@ -146,5 +146,5 @@ fn depth_10_bench_matches_the_reference() {
     ) else {
         return;
     };
-    assert_eq!(run.total, 92_062);
+    assert_eq!(run.total, 84_395);
 }
