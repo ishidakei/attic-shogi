@@ -49,8 +49,9 @@ struct BuildReferenceArgs {
     /// CPU target passed to the upstream Makefile.
     #[arg(long, default_value = "AVX2")]
     target_cpu: String,
-    /// C++ compiler the upstream Makefile invokes.
-    #[arg(long, default_value = "clang++")]
+    /// C++ compiler the upstream Makefile invokes. `clang++` with GCC 15's
+    /// libstdc++ rejects the reference's `osl_arena_map.cpp`; `g++` accepts it.
+    #[arg(long, default_value = "g++")]
     compiler: String,
     /// Python interpreter used by the upstream NNUE arch generator.
     #[arg(long, default_value = "python3")]
