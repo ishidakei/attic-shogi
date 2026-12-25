@@ -844,6 +844,9 @@ impl<R: BufRead, W: Write + Send + 'static> UsiDriver<R, W> {
                 // pondering has no earlier move list to rewind.
                 self.pos = Position::startpos();
                 self.last_position = (PositionSfen::StartPos, Vec::new());
+                if self.options.spin("RootDfpnTime") != 0 {
+                    self.info_string("RootDfpnTime is not supported: searching as if it were 0")?;
+                }
                 self.readyok()
             }
             IsreadyOutcome::LoadFailed(reason) => {
@@ -4455,6 +4458,47 @@ mod tests {
         assert_eq!(driver.pos, Position::startpos());
         assert!(matches!(driver.last_position.0, PositionSfen::StartPos));
         assert!(driver.last_position.1.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A non-zero `RootDfpnTime` is accepted and announced by one line at each
+    /// successful `isready`; `0` and any `RootDfpnHash` announce nothing.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn root_dfpn_time_is_accepted_and_reported_as_unsupported() {
+        const NOTICE: &str =
+            "info string RootDfpnTime is not supported: searching as if it were 0\n";
+        let (root, a, _b) = two_eval_dirs("root-dfpn");
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut driver = UsiDriver::new(io::empty(), Arc::clone(&output));
+        exec(&mut driver, "setoption name Threads value 1");
+        exec(&mut driver, "setoption name USI_Hash value 16");
+        exec(
+            &mut driver,
+            &format!("setoption name EvalDir value {}", a.display()),
+        );
+        let mut reply = |lines: &[&str]| -> String {
+            output.lock().unwrap().clear();
+            for line in lines {
+                exec(&mut driver, line);
+            }
+            shared_output(&output)
+        };
+
+        let out = reply(&["setoption name RootDfpnHash value 2048", "isready"]);
+        assert!(!out.contains("RootDfpn"), "{out}");
+        assert!(out.ends_with("readyok\n"), "{out}");
+
+        let out = reply(&["setoption name RootDfpnTime value 60000"]);
+        assert_eq!(out, "", "an in-range value is accepted silently");
+
+        let out = reply(&["isready"]);
+        assert_eq!(out.matches(NOTICE).count(), 1, "{out}");
+        assert!(out.ends_with(&format!("{NOTICE}readyok\n")), "{out}");
+
+        let out = reply(&["setoption name RootDfpnTime value 0", "isready"]);
+        assert!(!out.contains("RootDfpn"), "{out}");
+        assert!(out.ends_with("readyok\n"), "{out}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

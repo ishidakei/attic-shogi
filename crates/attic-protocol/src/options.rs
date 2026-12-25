@@ -197,6 +197,21 @@ fn declarations(book_options: BookOptionsVersion) -> Vec<OptionDecl> {
             min: 0,
             max: 9_223_372_036_854_775_807,
         },
+        // The time in ms and the table size in MiB of the reference's dedicated
+        // mate solver, which this engine does not have. Both values are stored
+        // and leave the search as it is.
+        OptionDecl::Spin {
+            name: "RootDfpnTime",
+            default: 0,
+            min: 0,
+            max: 60000,
+        },
+        OptionDecl::Spin {
+            name: "RootDfpnHash",
+            default: 64,
+            min: 1,
+            max: 2048,
+        },
         // The game ply past which the search adjudicates an unconditional draw.
         // A set value of `0` means unlimited.
         OptionDecl::Spin {
@@ -717,6 +732,8 @@ mod tests {
         );
         assert_eq!(s.get("DepthLimit"), Some(&OptionValue::Spin(0)));
         assert_eq!(s.get("NodesLimit"), Some(&OptionValue::Spin(0)));
+        assert_eq!(s.get("RootDfpnTime"), Some(&OptionValue::Spin(0)));
+        assert_eq!(s.get("RootDfpnHash"), Some(&OptionValue::Spin(64)));
         assert_eq!(s.get("MaxMovesToDraw"), Some(&OptionValue::Spin(0)));
         assert_eq!(s.get("PvInterval"), Some(&OptionValue::Spin(300)));
         assert_eq!(s.get("ConsiderationMode"), Some(&OptionValue::Check(false)));
@@ -1069,6 +1086,8 @@ mod tests {
                 "EnteringKingRule",
                 "DepthLimit",
                 "NodesLimit",
+                "RootDfpnTime",
+                "RootDfpnHash",
                 "MaxMovesToDraw",
                 "PvInterval",
                 "ConsiderationMode",

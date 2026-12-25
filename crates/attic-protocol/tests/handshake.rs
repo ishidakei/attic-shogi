@@ -40,6 +40,8 @@ option name FlippedBook type check default true\n\
 option name EnteringKingRule type combo default CSARule27 var NoEnteringKing var CSARule24 var CSARule24H var CSARule27 var CSARule27H var TryRule\n\
 option name DepthLimit type spin default 0 min 0 max 2147483647\n\
 option name NodesLimit type spin default 0 min 0 max 9223372036854775807\n\
+option name RootDfpnTime type spin default 0 min 0 max 60000\n\
+option name RootDfpnHash type spin default 64 min 1 max 2048\n\
 option name MaxMovesToDraw type spin default 0 min 0 max 100000\n\
 option name PvInterval type spin default 300 min 0 max 100000000\n\
 option name ConsiderationMode type check default false\n\
