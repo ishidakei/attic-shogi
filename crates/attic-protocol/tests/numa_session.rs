@@ -125,6 +125,8 @@ fn invalid_numa_policy_is_reported_and_keeps_the_previous_layout() {
          isready\n\
          setoption name NumaPolicy value 0,0\n\
          setoption name NumaPolicy value 0-3x:\n\
+         setoption name NumaPolicy value 0,1000000\n\
+         setoption name NumaPolicy value 1-0\n\
          isready\n\
          setoption name NumaPolicy value none\n\
          quit\n"
@@ -140,6 +142,8 @@ fn invalid_numa_policy_is_reported_and_keeps_the_previous_layout() {
         [
             "info string NumaPolicy: invalid value '0,0', keeping previous config.",
             "info string NumaPolicy: invalid value '0-3x:', keeping previous config.",
+            "info string NumaPolicy: invalid value '0,1000000', keeping previous config.",
+            "info string NumaPolicy: invalid value '1-0', keeping previous config.",
         ],
         "{out}"
     );

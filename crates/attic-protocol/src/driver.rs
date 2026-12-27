@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use attic_numa::{DEFAULT_POLICY, NumaConfig, NumaError, NumaIndex, SysfsOptions};
+use attic_numa::{DEFAULT_POLICY, NumaAutoPolicy, NumaConfig, NumaError, NumaIndex, SysfsOptions};
 use attic_search::{
     BookConfig, BookHit, EnteringKingConfig, EnteringKingRule, PonderSignal, Prng, PvBound, PvInfo,
     PvOutputConfig, PvSink, QSearch, RootMove, Search, SearchControl, SharedHistories, TimeControl,
@@ -2252,7 +2252,10 @@ fn numa_config_from_policy(policy: &str, opts: &SysfsOptions) -> Result<NumaConf
         "auto" | "system" => NumaConfig::from_sysfs(&DEFAULT_POLICY, true, opts),
         "hardware" => NumaConfig::from_sysfs(&DEFAULT_POLICY, false, opts),
         "none" => NumaConfig::default(),
-        other => NumaConfig::from_string(other)?,
+        other => {
+            let system = NumaConfig::from_sysfs(&NumaAutoPolicy::SystemNuma, false, opts);
+            NumaConfig::from_string(other, &system)?
+        }
     })
 }
 
@@ -3426,20 +3429,43 @@ mod tests {
         assert_eq!(none.num_numa_nodes(), 1);
         assert!(!none.is_custom_affinity());
 
-        let custom = numa_config_from_policy("0-3:4-7", &opts).unwrap();
+        let custom = numa_config_from_policy("0-1:2-3", &opts).unwrap();
         assert_eq!(custom.num_numa_nodes(), 2);
         assert!(custom.is_custom_affinity());
 
-        // A duplicate CPU, then a zero-node config.
+        // A CPU outside the process affinity exists all the same.
+        let narrow = SysfsOptions {
+            allowed_cpus: [0usize].into_iter().collect(),
+            ..opts.clone()
+        };
+        let outside = numa_config_from_policy("2-3", &narrow).unwrap();
+        assert_eq!(outside.to_string(), "2-3");
+
+        // CPUs the system does not have, a duplicate CPU, then two zero-node
+        // configs.
+        assert!(numa_config_from_policy("0-3:4-7", &opts).is_err());
         assert!(numa_config_from_policy("0,0", &opts).is_err());
         assert!(numa_config_from_policy("", &opts).is_err());
+        assert!(numa_config_from_policy("3-1", &opts).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The layout a custom node string gives on a machine with CPUs `0..64`,
+    /// whatever the machine running the test has.
+    fn custom_layout(s: &str) -> NumaConfig {
+        let opts = SysfsOptions {
+            root: PathBuf::from("/nonexistent"),
+            allowed_cpus: (0..64).collect(),
+            system_threads: 64,
+        };
+        numa_config_from_policy(s, &opts).unwrap()
+    }
+
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn info_strings_exact_formats() {
-        let cfg = NumaConfig::from_string("0-3,8:16-31").unwrap();
+        let cfg = custom_layout("0-3,8:16-31");
         assert_eq!(
             numa_config_information_as_string(&cfg),
             "Available processors: 0-3,8:16-31"
@@ -3454,14 +3480,14 @@ mod tests {
             "Using 2 threads"
         );
 
-        let two = NumaConfig::from_string("0-1:2-3").unwrap();
+        let two = custom_layout("0-1:2-3");
         assert_eq!(
             thread_allocation_information_as_string(2, &two, &[0, 1]),
             "Using 2 threads with NUMA node thread binding: 1/2:1/2"
         );
 
         // Trailing nodes are extended with `0/total`.
-        let three = NumaConfig::from_string("0-1:2-3:4-5").unwrap();
+        let three = custom_layout("0-1:2-3:4-5");
         assert_eq!(
             thread_allocation_information_as_string(2, &three, &[0, 0]),
             "Using 2 threads with NUMA node thread binding: 2/2:0/2:0/2"
@@ -3518,7 +3544,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn build_worker_shared_unbound_shares_one_set() {
-        let cfg = NumaConfig::from_string("0-3").unwrap();
+        let cfg = custom_layout("0-3");
         let ws = build_worker_shared(&cfg, &[], 4);
         assert_eq!(ws.len(), 4, "one handle per worker");
         for i in 1..4 {
@@ -3536,7 +3562,7 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn build_worker_shared_shares_continuation_history_per_node() {
         use attic_state::{Color, Piece, PieceKind, Square};
-        let cfg = NumaConfig::from_string("0:1").unwrap();
+        let cfg = custom_layout("0:1");
         let ws = build_worker_shared(&cfg, &[0, 1, 0, 1], 4);
         let workers: Vec<WorkerHistories> = ws
             .iter()
@@ -3567,7 +3593,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn build_worker_shared_unbound_rounds_thread_count_up() {
-        let cfg = NumaConfig::from_string("0-3").unwrap();
+        let cfg = custom_layout("0-3");
         let ws = build_worker_shared(&cfg, &[], 3);
         assert_eq!(ws.len(), 3);
         assert_eq!(ws[0].thread_count(), 4);

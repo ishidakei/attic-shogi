@@ -47,6 +47,8 @@ pub const DEFAULT_POLICY: NumaAutoPolicy = NumaAutoPolicy::BundledL3 { bundle_si
 pub enum NumaError {
     /// A CPU index was assigned to a node while already owned by another.
     DuplicateCpu(CpuIndex),
+    /// A CPU index the system does not have.
+    UnknownCpu(CpuIndex),
     /// No node held a single parseable CPU index.
     NoNodes,
 }
@@ -57,6 +59,7 @@ impl fmt::Display for NumaError {
             NumaError::DuplicateCpu(c) => {
                 write!(f, "CPU {c} is assigned to more than one NUMA node")
             }
+            NumaError::UnknownCpu(c) => write!(f, "CPU {c} does not exist on this system"),
             NumaError::NoNodes => write!(f, "no NUMA node could be parsed"),
         }
     }
@@ -125,13 +128,19 @@ impl NumaConfig {
     /// Parse the reference's custom node syntax, e.g.
     /// `"0-15,32-47:16-31,48-63"`: `':'` separates nodes, `','` separates
     /// entries, `"a-b"` is an inclusive range, and empty node groups are
-    /// skipped. A repeated CPU is a [`NumaError::DuplicateCpu`], and a string
-    /// yielding no node at all is [`NumaError::NoNodes`].
+    /// skipped. A CPU that `system` does not assign is a
+    /// [`NumaError::UnknownCpu`], a repeated one is a
+    /// [`NumaError::DuplicateCpu`], and a string yielding no node at all is
+    /// [`NumaError::NoNodes`].
+    ///
+    /// `system` is the machine's own layout, detected without respecting the
+    /// process affinity: a CPU outside the affinity still exists and may be
+    /// named.
     ///
     /// An entry that is not a valid index or range is dropped rather than
     /// rejected, as in the reference: `"0-15:16-31x"` is the one-node layout
     /// `"0-15"`.
-    pub fn from_string(s: &str) -> Result<Self, NumaError> {
+    pub fn from_string(s: &str, system: &NumaConfig) -> Result<Self, NumaError> {
         let mut cfg = Self::empty();
 
         let mut n: NumaIndex = 0;
@@ -139,6 +148,9 @@ impl NumaConfig {
             let indices = indices_from_shortened_string(node_str);
             if !indices.is_empty() {
                 for idx in indices {
+                    if !system.is_cpu_assigned(idx) {
+                        return Err(NumaError::UnknownCpu(idx));
+                    }
                     if !cfg.add_cpu_to_node(n, idx) {
                         return Err(NumaError::DuplicateCpu(idx));
                     }
@@ -450,7 +462,8 @@ impl NumaConfig {
 
 impl fmt::Display for NumaConfig {
     /// The canonical shortened form, re-compressing consecutive CPUs into `"a-b"`
-    /// ranges. `from_string(x.to_string())` reproduces `x`'s node structure.
+    /// ranges. Parsing it back with [`NumaConfig::from_string`] reproduces the
+    /// node structure.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut is_first_node = true;
         for cpus in &self.nodes {
@@ -550,8 +563,7 @@ fn parse_size_t(s: &str) -> Option<CpuIndex> {
 /// separates entries, each a single index or an inclusive `"a-b"` range, with
 /// empty entries and entries that do not parse skipped.
 fn indices_from_shortened_string(s: &str) -> Vec<CpuIndex> {
-    // The reference's guard against a range exhausting memory. Its unsigned
-    // subtraction wraps for a descending range, which is skipped as a result.
+    // Keeps a range from exhausting memory.
     const MAX_INDICES: CpuIndex = 1 << 20;
 
     let mut indices = Vec::new();
@@ -574,11 +586,10 @@ fn indices_from_shortened_string(s: &str) -> Vec<CpuIndex> {
             }
             [first, last] => {
                 if let (Some(cfirst), Some(clast)) = (parse_size_t(first), parse_size_t(last))
-                    && clast.wrapping_sub(cfirst) < MAX_INDICES
+                    && cfirst <= clast
+                    && clast - cfirst < MAX_INDICES
                 {
-                    for c in cfirst..=clast {
-                        indices.push(c);
-                    }
+                    indices.extend(cfirst..=clast);
                 }
             }
             // The reference handles only the 1- and 2-part cases.
@@ -829,6 +840,12 @@ mod tests {
         cpus.iter().copied().collect()
     }
 
+    /// Parse a custom node string for a machine with CPUs `0..64`.
+    fn parse_custom(s: &str) -> Result<NumaConfig, NumaError> {
+        let cpus: Vec<CpuIndex> = (0..64).collect();
+        NumaConfig::from_string(s, &config_from_nodes(&[&cpus]))
+    }
+
     #[test]
     fn parse_simple_list_and_range() {
         assert_eq!(indices_from_shortened_string("0-3,8"), vec![0, 1, 2, 3, 8]);
@@ -855,11 +872,43 @@ mod tests {
     #[test]
     fn descending_range_is_empty() {
         assert_eq!(indices_from_shortened_string("5-3"), Vec::<CpuIndex>::new());
+        assert_eq!(indices_from_shortened_string("5-3,7"), vec![7]);
+        // An unsigned `last - first` would wrap to 1 here.
+        assert_eq!(
+            indices_from_shortened_string(&format!("{}-0", CpuIndex::MAX)),
+            Vec::<CpuIndex>::new()
+        );
+    }
+
+    #[test]
+    fn range_up_to_the_largest_index_ends() {
+        let max = CpuIndex::MAX;
+        assert_eq!(
+            indices_from_shortened_string(&format!("{}-{max}", max - 1)),
+            vec![max - 1, max]
+        );
+    }
+
+    #[test]
+    fn from_string_cpu_the_system_lacks_fails() {
+        // CPU 2 is a hole in the machine's numbering.
+        let system = config_from_nodes(&[&[0, 1], &[3, 4]]);
+        assert_eq!(
+            NumaConfig::from_string("0-1:3-4", &system).map(|c| c.to_string()),
+            Ok("0-1:3-4".to_string())
+        );
+        for (s, cpu) in [("5", 5), ("0:2", 2), ("0-3", 2), ("0-1:3-5", 5)] {
+            assert_eq!(
+                NumaConfig::from_string(s, &system).map(|c| c.to_string()),
+                Err(NumaError::UnknownCpu(cpu)),
+                "{s:?}"
+            );
+        }
     }
 
     #[test]
     fn from_string_valid_two_nodes() {
-        let cfg = NumaConfig::from_string("0-15,32-47:16-31,48-63").unwrap();
+        let cfg = parse_custom("0-15,32-47:16-31,48-63").unwrap();
         assert_eq!(cfg.num_numa_nodes(), 2);
         assert_eq!(cfg.num_cpus_in_numa_node(0), 32);
         assert_eq!(cfg.num_cpus_in_numa_node(1), 32);
@@ -874,7 +923,7 @@ mod tests {
 
     #[test]
     fn from_string_empty_groups_are_skipped() {
-        let cfg = NumaConfig::from_string("0-3::4-7").unwrap();
+        let cfg = parse_custom("0-3::4-7").unwrap();
         assert_eq!(cfg.num_numa_nodes(), 2);
         assert_eq!(cfg.nodes()[0], set(&[0, 1, 2, 3]));
         assert_eq!(cfg.nodes()[1], set(&[4, 5, 6, 7]));
@@ -883,7 +932,7 @@ mod tests {
     #[test]
     fn from_string_duplicate_cpu_within_node_fails() {
         assert!(matches!(
-            NumaConfig::from_string("0,0"),
+            parse_custom("0,0"),
             Err(NumaError::DuplicateCpu(0))
         ));
     }
@@ -891,7 +940,7 @@ mod tests {
     #[test]
     fn from_string_duplicate_cpu_across_nodes_fails() {
         assert!(matches!(
-            NumaConfig::from_string("0-3:3-5"),
+            parse_custom("0-3:3-5"),
             Err(NumaError::DuplicateCpu(3))
         ));
     }
@@ -900,7 +949,7 @@ mod tests {
     fn from_string_zero_nodes_fails() {
         for s in ["", ":", "::", ",", "x", "-1", "3-1", "abc:def", "0-2000000"] {
             assert_eq!(
-                NumaConfig::from_string(s).map(|c| c.to_string()),
+                parse_custom(s).map(|c| c.to_string()),
                 Err(NumaError::NoNodes),
                 "{s:?}"
             );
@@ -909,9 +958,9 @@ mod tests {
 
     #[test]
     fn from_string_drops_unparseable_entries() {
-        let cfg = NumaConfig::from_string("0-15:16-31x").unwrap();
+        let cfg = parse_custom("0-15:16-31x").unwrap();
         assert_eq!(cfg.to_string(), "0-15");
-        let cfg = NumaConfig::from_string("1x,2:3").unwrap();
+        let cfg = parse_custom("1x,2:3").unwrap();
         assert_eq!(cfg.to_string(), "2:3");
     }
 
@@ -958,21 +1007,21 @@ mod tests {
 
     #[test]
     fn to_string_canonical_range_compression() {
-        let cfg = NumaConfig::from_string("0,1,2,3,8:16-31").unwrap();
+        let cfg = parse_custom("0,1,2,3,8:16-31").unwrap();
         assert_eq!(cfg.to_string(), "0-3,8:16-31");
     }
 
     #[test]
     fn to_string_single_cpu_nodes() {
-        let cfg = NumaConfig::from_string("0:5:9").unwrap();
+        let cfg = parse_custom("0:5:9").unwrap();
         assert_eq!(cfg.to_string(), "0:5:9");
     }
 
     #[test]
     fn to_string_round_trip() {
         for s in ["0-3,8:16-31", "0:1:2", "0-63", "0,2,4,6"] {
-            let cfg = NumaConfig::from_string(s).unwrap();
-            let round = NumaConfig::from_string(&cfg.to_string()).unwrap();
+            let cfg = parse_custom(s).unwrap();
+            let round = parse_custom(&cfg.to_string()).unwrap();
             assert_eq!(cfg.to_string(), round.to_string());
             assert_eq!(cfg.nodes(), round.nodes());
         }
@@ -1066,7 +1115,7 @@ mod tests {
     fn suggests_binding_custom_affinity_always_true() {
         // `custom_affinity` short-circuits before every other check, even for a
         // single thread.
-        let cfg = NumaConfig::from_string("0-3:4-7").unwrap();
+        let cfg = parse_custom("0-3:4-7").unwrap();
         assert!(cfg.is_custom_affinity());
         assert!(cfg.suggests_binding_threads(1));
         assert!(cfg.suggests_binding_threads(8));

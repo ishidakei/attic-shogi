@@ -203,7 +203,9 @@ fn unassigned_cpu_falls_back_to_system_node_zero() {
     // The sole CPU does not appear in the fixture's system topology, so the
     // lookup falls back to system node 0.
     let o = opts("two_node_l3", all_cpus(8), 8);
-    let cfg = NumaConfig::from_string("100").expect("valid custom config");
+    let machine = opts("no_such_fixture", all_cpus(101), 101);
+    let system = NumaConfig::from_sysfs(&NumaAutoPolicy::SystemNuma, false, &machine);
+    let cfg = NumaConfig::from_string("100", &system).expect("valid custom config");
     assert_eq!(cfg.system_node_of_logical(0, &o), 0);
 }
 

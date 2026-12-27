@@ -106,7 +106,7 @@ pub fn parse_line(input: &str) -> Command {
         "isready" => Command::IsReady,
         "usinewgame" => Command::UsiNewGame,
         "quit" => Command::Quit,
-        "setoption" => parse_setoption(parts),
+        "setoption" => parse_setoption(&input.trim_start()["setoption".len()..]),
         "position" => parse_position(trimmed, parts),
         "go" => parse_go(input.trim_suffix('\n'), trimmed),
         "stop" => Command::Stop,
@@ -259,6 +259,14 @@ impl<'a> ArgStream<'a> {
         (end > 0).then(|| &s[..end])
     }
 
+    /// Everything left on the line, without its leading whitespace and its
+    /// trailing spaces, tabs and line ending.
+    fn rest_of_line(self) -> &'a str {
+        self.rest
+            .trim_start_matches(is_stream_space)
+            .trim_end_matches([' ', '\t', '\r', '\n'])
+    }
+
     /// The integer at the cursor: an optional sign and at least one decimal
     /// digit, consumed up to the first non-digit. `None` when there is no
     /// digit or the value does not fit `T`. For an unsigned `T` a minus sign
@@ -308,18 +316,23 @@ macro_rules! signed_stream_integer {
 }
 signed_stream_integer!(i32, i64);
 
-fn parse_setoption<'a>(parts: impl Iterator<Item = &'a str>) -> Command {
-    // USI: setoption name <NAME...> [value <VALUE...>]
-    // Read as the reference reads it: the first token is skipped whatever it
-    // is, the name is every token up to the first `value`, and the value is
-    // everything after it, each joined back with single spaces. A line with no
-    // name therefore sets the empty name, which is reported as unknown.
-    let mut parts = parts.skip(1);
-    let name: Vec<&str> = parts.by_ref().take_while(|&t| t != "value").collect();
-    let value: Vec<&str> = parts.collect();
+/// Parse the arguments of `setoption name <NAME...> [value <VALUE...>]`.
+///
+/// The first word is skipped whatever it is, and the name is every word up to
+/// the first `value`, joined with single spaces. A line with no name therefore
+/// sets the empty name, which is reported as unknown. The value is the rest of
+/// the line, with the whitespace inside it kept because it is significant in a
+/// path.
+fn parse_setoption(args: &str) -> Command {
+    let mut args = ArgStream { rest: args };
+    args.word();
+    let mut name: Vec<&str> = Vec::new();
+    while let Some(word) = args.word().filter(|&w| w != "value") {
+        name.push(word);
+    }
     Command::SetOption {
         name: name.join(" "),
-        value: value.join(" "),
+        value: args.rest_of_line().to_string(),
     }
 }
 
@@ -426,6 +439,35 @@ mod tests {
             Command::SetOption {
                 name: "EvalDir".to_string(),
                 value: "/srv/eval dir/sub".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn setoption_value_keeps_inner_whitespace_and_drops_trailing() {
+        for line in [
+            "setoption name EvalDir value /srv/eval  dir/a\tb",
+            "setoption name EvalDir value  \t/srv/eval  dir/a\tb \t \r\n",
+            "  setoption  name  EvalDir  value /srv/eval  dir/a\tb  \n",
+        ] {
+            assert_eq!(
+                parse_line(line),
+                Command::SetOption {
+                    name: "EvalDir".to_string(),
+                    value: "/srv/eval  dir/a\tb".to_string(),
+                },
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setoption_value_of_only_whitespace_is_empty() {
+        assert_eq!(
+            parse_line("setoption name EvalDir value  \t \r\n"),
+            Command::SetOption {
+                name: "EvalDir".to_string(),
+                value: String::new(),
             }
         );
     }
