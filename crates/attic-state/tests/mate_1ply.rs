@@ -168,3 +168,16 @@ fn finds_a_move_mate() {
     assert_eq!(format_usi_move(m), "9c9b");
     assert!(!m.is_drop(), "expected a board move, got a drop");
 }
+
+#[test]
+fn finds_a_mate_for_a_side_without_a_king() {
+    let pos = parse_sfen("4k4/9/4P4/9/9/9/9/9/9 b G2r2b3g4s4n4l17p 1").unwrap();
+    let mate = pos.mate_1ply().expect("a gold drop mates");
+    assert_eq!(format_usi_move(mate), "G*5b");
+}
+
+#[test]
+fn finds_no_mate_against_a_side_without_a_king() {
+    let pos = parse_sfen("9/9/4P4/9/9/9/9/9/4K4 b G2r2b3g4s4n4l17p 1").unwrap();
+    assert_eq!(pos.mate_1ply(), None);
+}

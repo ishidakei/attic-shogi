@@ -1,4 +1,4 @@
-//! Depth-1 search parity test: run the `go depth 1` root search against six
+//! Depth-1 search parity test: run the `go depth 1` root search against eight
 //! reference-captured fixtures and assert **bestmove, score and nodes** all
 //! match exactly.
 //!
@@ -33,6 +33,8 @@ const FIXTURES: &[&str] = &[
     "check-evasion.json",
     "promotion-zone-edges.json",
     "sennichite.json",
+    "no-black-king.json",
+    "no-white-king.json",
 ];
 
 #[derive(Debug, Deserialize)]

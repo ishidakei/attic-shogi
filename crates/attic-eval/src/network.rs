@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use attic_state::{Color, Position, Square};
 
-use crate::features::king_square;
 use crate::simd::post_ft_kernel;
 use crate::transformer::{Accumulator, FT_OUTPUT_DIMS};
 use crate::types::{
@@ -58,23 +57,24 @@ const E_RANK_TO_INDEX: [usize; 9] = [0, 0, 0, 1, 1, 1, 2, 2, 2];
 /// forward frame and the enemy-king rank in the opposite one, then combined
 /// through the `k*ToIndex` tables and clamped to `[0, LAYER_STACKS)`.
 ///
-/// # Panics
-/// Panics if either king is missing.
+/// A missing king counts as standing on Black's rank 0 before the flip, for
+/// either colour, as in YaneuraOu.
 pub fn layer_stack_index(pos: &Position) -> usize {
     let stm = pos.side_to_move();
-    let f_king = king_square(pos, stm);
-    let e_king = king_square(pos, stm.flip());
+    let king_rank = |color: Color| pos.king_square(color).map_or(0, Square::rank);
+    let f_king_rank = king_rank(stm);
+    let e_king_rank = king_rank(stm.flip());
 
     // White flips ranks, so that both colours reason in an own-side-forward
     // frame.
-    let flip = |sq: Square| (Square::RANKS - 1 - sq.rank()) as usize;
+    let flip = |rank: u8| (Square::RANKS - 1 - rank) as usize;
     let f_rank = match stm {
-        Color::Black => f_king.rank() as usize,
-        Color::White => flip(f_king),
+        Color::Black => f_king_rank as usize,
+        Color::White => flip(f_king_rank),
     };
     let e_rank = match stm {
-        Color::Black => flip(e_king),
-        Color::White => e_king.rank() as usize,
+        Color::Black => flip(e_king_rank),
+        Color::White => e_king_rank as usize,
     };
 
     (F_RANK_TO_INDEX[f_rank] + E_RANK_TO_INDEX[e_rank]).min(LAYER_STACKS - 1)
@@ -86,10 +86,6 @@ pub fn layer_stack_index(pos: &Position) -> usize {
 ///
 /// The network is passed explicitly: there is no global registry, so the
 /// Evaluation layer never reaches up to Protocol for it.
-///
-/// # Panics
-/// Panics if `pos` is missing either king (via feature extraction and bucket
-/// selection).
 pub fn evaluate(net: &NnueNetwork, pos: &Position) -> i32 {
     let mut acc = Accumulator::new();
     acc.refresh(net, pos);
@@ -99,9 +95,6 @@ pub fn evaluate(net: &NnueNetwork, pos: &Position) -> i32 {
 /// Static NNUE evaluation of `pos` from an already-computed accumulator, which
 /// must be current for `pos` on both perspectives. The search's entry point,
 /// threading an incrementally-updated accumulator through the tree.
-///
-/// # Panics
-/// Panics if `pos` is missing either king (via bucket selection).
 pub fn evaluate_with(net: &NnueNetwork, acc: &Accumulator, pos: &Position) -> i32 {
     let bucket = layer_stack_index(pos);
     debug_assert!(bucket < net.stacks.len());
@@ -436,6 +429,25 @@ mod tests {
         let startpos = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
         assert_eq!(oracle_bucket(startpos), 8);
         assert_eq!(layer_stack_index(&parse_sfen(startpos).unwrap()), 8);
+    }
+
+    #[test]
+    fn layer_stack_index_reads_a_missing_king_as_rank_zero() {
+        // The kings present stand on their own back ranks, own third 6 and
+        // enemy third 2. Rank 0 is the far third for a missing Black king and
+        // the back rank for a missing White one.
+        for (sfen, want) in [
+            ("4k4/9/9/9/9/9/9/9/9 b - 1", 2),
+            ("4k4/9/9/9/9/9/9/9/9 w - 1", 6),
+            ("9/9/9/9/9/9/9/9/4K4 b - 1", 8),
+            ("9/9/9/9/9/9/9/9/4K4 w - 1", 8),
+        ] {
+            assert_eq!(
+                layer_stack_index(&parse_sfen(sfen).unwrap()),
+                want,
+                "{sfen}"
+            );
+        }
     }
 
     #[test]

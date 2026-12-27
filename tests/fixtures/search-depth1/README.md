@@ -10,6 +10,10 @@ The positions (SFENs — and for `sennichite.json` the same `moves` array) mirro
 the depth-3 set in `tests/fixtures/search/`; only the search depth differs. The
 depth-3 fixtures remain the parity set for depth-3 search and are unchanged.
 
+`no-black-king.json` and `no-white-king.json` are the exceptions: each position
+has only one king, the first with the kingless side to move and the second with
+the kingless side waiting.
+
 ## Schema
 
 ```json

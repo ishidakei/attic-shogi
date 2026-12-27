@@ -1017,16 +1017,11 @@ impl Position {
 
         // A board move exposes the king only by moving a sole slider-blocker off
         // its pin ray; in check, the contract leaves that the only illegality.
-        let (own_king, pinned) = {
-            let ci = self.check_info();
-            (ci.own_king, ci.blockers[us.index()])
-        };
+        // Without an own king nothing is pinned, so every such move is legal.
+        let ci = self.check_info();
         let from = m.from_sq();
-        let oks = match own_king {
-            Some(k) => k,
-            None => return false,
-        };
-        !pinned.test(from) || aligned(oks, from, m.to_sq())
+        !ci.blockers[us.index()].test(from)
+            || ci.own_king.is_some_and(|oks| aligned(oks, from, m.to_sq()))
     }
 
     /// A copy-apply-scan form of `is_legal`, kept as its oracle.
@@ -1037,7 +1032,7 @@ impl Position {
         apply_to_board(&mut board, m, mover);
         match try_find_king(&board, mover) {
             Some(king_sq) => !is_attacked_by(&board, king_sq, mover.flip()),
-            None => false,
+            None => true,
         }
     }
 
@@ -1967,6 +1962,18 @@ mod tests {
         let king_step = Move::make(Square::new(4, 0).unwrap(), Square::new(5, 0).unwrap(), king);
         assert!(p.is_legal(king_step), "a safe king step must be legal");
         assert!(legal.contains(&king_step));
+    }
+
+    #[test]
+    fn every_move_is_legal_without_an_own_king() {
+        let p = pos("4k4/9/9/9/9/9/4P4/9/9 b - 1");
+        let push = Move::make(
+            Square::new(4, 6).unwrap(),
+            Square::new(4, 5).unwrap(),
+            Piece::new(PieceKind::Pawn, Color::Black),
+        );
+        assert!(p.is_legal(push));
+        assert_eq!(legal_moves(&p), [push]);
     }
 
     #[test]

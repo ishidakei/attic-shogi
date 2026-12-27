@@ -139,10 +139,6 @@ impl Search {
     ///
     /// Emits one [`SearchInfo`] report when a move is chosen, and none, with a
     /// `None` best move, when the side to move has no legal move.
-    ///
-    /// # Panics
-    /// Panics if `pos` (or any child) is missing either king, via the eval
-    /// crate's feature extraction and bucket selection.
     pub fn go(
         &self,
         pos: &Position,

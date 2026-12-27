@@ -68,9 +68,6 @@ impl Accumulator {
     ///
     /// The column addition wraps. Overflow there is intentional and matches
     /// upstream: the downstream clipped output transform saturates anyway.
-    ///
-    /// # Panics
-    /// Panics if `pos` is missing either king (via [`active_features`]).
     pub fn refresh(&mut self, net: &NnueNetwork, pos: &Position) {
         for color in [Color::Black, Color::White] {
             let feats = active_features(pos, color);
@@ -90,9 +87,6 @@ impl Accumulator {
     /// `do_move`/`undo_move` internally to read the post-move active features,
     /// so `pos` comes back byte-for-byte unchanged and the caller still applies
     /// the real move itself.
-    ///
-    /// # Panics
-    /// Panics if `pos` (before or after `mv`) is missing either king.
     pub fn update_after_move(
         &self,
         net: &NnueNetwork,
@@ -149,10 +143,6 @@ impl Accumulator {
     /// `post_pos` must be the position **after** the move, and is read only to
     /// full-refresh a perspective whose own king moved. Writing into a
     /// caller-owned `dst` lets the search reuse a preallocated per-worker stack.
-    ///
-    /// # Panics
-    /// Panics if `post_pos` is missing either king (via [`active_features`] on a
-    /// refreshed perspective).
     pub fn derive_into(
         src: &Accumulator,
         dst: &mut Accumulator,
@@ -195,9 +185,6 @@ impl Accumulator {
     /// The reference ships its own finny tables dormant behind an undefined
     /// `USE_FINNY_TABLES`, so this adapts code it does not itself run. Being
     /// value-invariant, it changes no search behaviour and no node count.
-    ///
-    /// # Panics
-    /// Panics if `post_pos` is missing either king.
     pub fn derive_into_cached(
         src: &Accumulator,
         dst: &mut Accumulator,

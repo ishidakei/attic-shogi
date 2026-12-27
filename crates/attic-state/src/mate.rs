@@ -301,7 +301,8 @@ struct Ctx<'a> {
     us: Color,
     them: Color,
     sq_king: Square,
-    our_king: Square,
+    /// `None` when Us has no king; `our_pinned` is then empty.
+    our_king: Option<Square>,
     occ_all: Bb,
     occ_us: Bb,
     bb_drop: Bb,
@@ -317,7 +318,9 @@ struct Ctx<'a> {
 /// `discovered(from, to, ourKing, ourPinned)` — moving `from`→`to` exposes Us's
 /// own king (an illegal move).
 fn discovered(ctx: &Ctx, from: Square, to: Square) -> bool {
-    !ctx.our_pinned.is_empty() && ctx.our_pinned.contains(from) && !aligned(from, to, ctx.our_king)
+    !ctx.our_pinned.is_empty()
+        && ctx.our_pinned.contains(from)
+        && ctx.our_king.is_some_and(|king| !aligned(from, to, king))
 }
 
 /// Can the `king_color` king reach a square other than `to` / `bb_avoid`?
@@ -1011,7 +1014,8 @@ impl Position {
     }
 }
 
-/// Build the per-query [`Ctx`], or `None` when either king is missing.
+/// Build the per-query [`Ctx`], or `None` when Them has no king to mate. Us
+/// may lack one, as the attacker of a mate problem does.
 fn mate_ctx(pos: &Position) -> Option<Ctx<'_>> {
     let board = pos.board();
     let us = pos.side_to_move();
@@ -1025,7 +1029,7 @@ fn mate_ctx(pos: &Position) -> Option<Ctx<'_>> {
         let ci = pos.check_info();
         (
             ci.enemy_king()?,
-            ci.own_king()?,
+            ci.own_king(),
             Bb(ci.blockers(them)),
             Bb(ci.blockers(us)),
         )

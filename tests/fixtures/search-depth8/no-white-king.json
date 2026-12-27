@@ -1,0 +1,8 @@
+{
+  "sfen": "l7l/1r1sg4/2nppgsp1/p1p3p1p/1p2N4/2P1P1P2/PPSP1PB1P/3GG1SR1/LN2K3L b BNPp 1",
+  "depth": 8,
+  "bestmove": "5e4c+",
+  "score": { "cp": 4417 },
+  "nodes": 2146,
+  "pv": ["5e4c+", "5b4c", "2h2i", "8e8f", "8g8f", "P*8g", "9g9f"]
+}

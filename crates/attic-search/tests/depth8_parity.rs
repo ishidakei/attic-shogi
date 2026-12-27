@@ -39,7 +39,7 @@ const PAWN_VALUE: i32 = 90;
 /// Engine default `USI_Hash` in MiB (`tests/fixtures/search-depth8/README.md`).
 const HASH_MB: usize = 1024;
 
-/// The six fixtures, each gating `bestmove` / `score` / `nodes` hard.
+/// The fixtures, each gating `bestmove` / `score` / `nodes` hard.
 const FIXTURES: &[&str] = &[
     "startpos.json",
     "drop-heavy.json",
@@ -47,6 +47,8 @@ const FIXTURES: &[&str] = &[
     "check-evasion.json",
     "promotion-zone-edges.json",
     "sennichite.json",
+    "no-black-king.json",
+    "no-white-king.json",
 ];
 
 #[derive(Debug, Deserialize)]

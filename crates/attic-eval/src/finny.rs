@@ -137,7 +137,8 @@ impl FinnyCache {
     /// head for why the decomposition cannot change the result.
     ///
     /// # Panics
-    /// Panics if `pos` is missing `perspective`'s king.
+    /// Panics if `pos` is missing `perspective`'s king. Only a move of that king
+    /// asks for a rebuild, so a side without one never gets here.
     pub(crate) fn refresh_into(
         &mut self,
         net: &NnueNetwork,

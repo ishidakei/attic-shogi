@@ -16,7 +16,11 @@ Each file pins the reference engine's search result for a single starting `sfen`
 at depth 8 with deterministic parameters. `tests/depth8_parity.rs` asserts
 **bestmove, score, and nodes** exactly for each fixture (each triple inseparable).
 
-> **All six fixtures now match the ported engine exactly.** `startpos` used to
+`no-black-king.json` and `no-white-king.json` are the exceptions: each position
+has only one king, the first with the kingless side to move and the second with
+the kingless side waiting.
+
+> **All fixtures now match the ported engine exactly.** `startpos` used to
 > diverge due to **two** pre-existing bugs (present before the
 > singular-extension port), both since fixed: (1) the engine's Zobrist tables
 > aliased the hash-indexed

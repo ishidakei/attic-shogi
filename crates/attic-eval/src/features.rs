@@ -188,29 +188,28 @@ fn encode_feature(sq_k_code: usize, p_adj: usize) -> FeatureIndex {
     idx as FeatureIndex
 }
 
-/// Locate `color`'s king.
-///
-/// # Panics
-/// Panics if `color` has no king: every position fed to the evaluator must have
-/// both, as the reference's `pos.king_square` contract requires.
-pub(crate) fn king_square(pos: &Position, color: Color) -> Square {
-    pos.king_square(color)
-        .unwrap_or_else(|| panic!("position has no {color:?} king"))
+/// The king square standing in for a missing king, already seen from its own
+/// side. The network has no input for the case; this is YaneuraOu's choice, and
+/// it is applied after the rotation, so both colours use the same square.
+const MISSING_KING_PERSP: Square = Square::from_index(0).unwrap();
+
+/// `persp`'s own king square as seen from its side.
+#[inline]
+fn own_king_from_persp(pos: &Position, persp: Color) -> Square {
+    pos.king_square(persp)
+        .map_or(MISSING_KING_PERSP, |sq| from_persp(sq, persp))
 }
 
-/// An 81-square mailbox scan, the oracle for [`king_square`].
+/// An 81-square mailbox scan, the oracle for [`Position::king_square`].
 #[cfg(test)]
-fn king_square_scan(pos: &Position, color: Color) -> Square {
-    for index in 0..Square::COUNT as u8 {
-        let sq = Square::from_index(index).expect("index < Square::COUNT is valid");
-        if let Some(piece) = pos.board().get(sq)
-            && piece.kind == PieceKind::King
-            && piece.color == color
-        {
-            return sq;
-        }
-    }
-    panic!("position has no {color:?} king");
+fn king_square_scan(pos: &Position, color: Color) -> Option<Square> {
+    (0..Square::COUNT as u8)
+        .filter_map(Square::from_index)
+        .find(|&sq| {
+            pos.board()
+                .get(sq)
+                .is_some_and(|p| p.kind == PieceKind::King && p.color == color)
+        })
 }
 
 /// Active `HalfKA_hm2` feature indices for one `perspective` of `pos`: one per
@@ -223,9 +222,6 @@ fn king_square_scan(pos: &Position, color: Color) -> Square {
 /// piece contributes the feature `E_KING * sq_k_code + 0`. The accumulator sums
 /// feature columns, so those repeated zero-features shift the result: omitting
 /// them diverges from ground truth on any sparse position.
-///
-/// # Panics
-/// Panics if `pos` is missing the `perspective` side's king.
 pub fn active_features(pos: &Position, perspective: Color) -> Vec<FeatureIndex> {
     let mut list = Vec::with_capacity(MAX_ACTIVE_FEATURES);
     active_features_into(pos, perspective, &mut list);
@@ -234,9 +230,6 @@ pub fn active_features(pos: &Position, perspective: Color) -> Vec<FeatureIndex> 
 
 /// [`active_features`] writing into a caller-owned buffer, so that the
 /// finny-table cache's king-move arm does not allocate per node.
-///
-/// # Panics
-/// Panics if `pos` is missing the `perspective` side's king.
 pub(crate) fn active_features_into(
     pos: &Position,
     perspective: Color,
@@ -245,7 +238,7 @@ pub(crate) fn active_features_into(
     list.clear();
     list.reserve(MAX_ACTIVE_FEATURES);
 
-    let own_king_persp = from_persp(king_square(pos, perspective), perspective);
+    let own_king_persp = own_king_from_persp(pos, perspective);
     let mirror = needs_mirror(own_king_persp);
     let sq_k_code = mirror_if_needed(own_king_persp, mirror).index() as usize;
 
@@ -470,8 +463,7 @@ impl MoveDelta {
     /// mutated.
     ///
     /// # Panics
-    /// Panics if a non-drop move has no piece on its origin square, or if an
-    /// incrementally-updated perspective is missing its king.
+    /// Panics if a non-drop move has no piece on its origin square.
     pub fn from_move(pos: &Position, mv: Move) -> MoveDelta {
         let mover = pos.side_to_move();
         let to = mv.to_sq();
@@ -543,7 +535,7 @@ impl MoveDelta {
             }
             // The perspective's own king did not move, so its `(sq_k_code,
             // mirror)` is the same pre- and post-move.
-            let king_persp = from_persp(king_square(pos, persp), persp);
+            let king_persp = own_king_from_persp(pos, persp);
             let mirror = needs_mirror(king_persp);
             let sq_k_code = mirror_if_needed(king_persp, mirror).index() as usize;
 
@@ -623,11 +615,30 @@ mod tests {
             let pos = parse_sfen(sfen).unwrap();
             for color in [Color::Black, Color::White] {
                 assert_eq!(
-                    king_square(&pos, color),
+                    pos.king_square(color),
                     king_square_scan(&pos, color),
                     "sfen `{sfen}` color {color:?}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn missing_king_takes_the_same_square_for_both_perspectives() {
+        for (sfen, persp) in [
+            ("4k4/9/9/9/9/9/9/9/9 b P 1", Color::Black),
+            ("9/9/9/9/9/9/9/9/4K4 b P 1", Color::White),
+        ] {
+            let pos = parse_sfen(sfen).unwrap();
+            let list = active_features(&pos, persp);
+            assert_eq!(list.len(), MAX_ACTIVE_FEATURES);
+            // King code 0, so every index stays inside the first king block.
+            assert!(list.iter().all(|&i| (i as usize) < E_KING), "{persp:?}");
+            // One king and one pawn are present; the rest is padding.
+            let padding = list
+                .iter()
+                .filter(|&&i| i == BONA_PIECE_ZERO as FeatureIndex);
+            assert_eq!(padding.count(), MAX_ACTIVE_FEATURES - 2, "{persp:?}");
         }
     }
 
@@ -659,7 +670,7 @@ mod tests {
     fn startpos_both_kings_share_one_plane() {
         let pos = parse_sfen(STARTPOS).unwrap();
         for persp in [Color::Black, Color::White] {
-            let own_king_persp = from_persp(king_square(&pos, persp), persp);
+            let own_king_persp = own_king_from_persp(&pos, persp);
             let mirror = needs_mirror(own_king_persp);
             let sq_k_code = mirror_if_needed(own_king_persp, mirror).index() as usize;
             let plane_lo = (E_KING * sq_k_code + FE_END) as FeatureIndex;
@@ -707,7 +718,7 @@ mod tests {
 
             // The real features are distinct; the padding slots all repeat the
             // single BONA_PIECE_ZERO feature for this perspective's king.
-            let own_king_persp = from_persp(king_square(&pos, persp), persp);
+            let own_king_persp = own_king_from_persp(&pos, persp);
             let mirror = needs_mirror(own_king_persp);
             let sq_k_code = mirror_if_needed(own_king_persp, mirror).index() as usize;
             let pad = (E_KING * sq_k_code) as FeatureIndex;
@@ -747,7 +758,7 @@ mod tests {
         // friend pawns occupy `F_HAND_PAWN+{1,2}` and the enemy ones
         // `E_HAND_PAWN+{1,2}`, all offset by the same king block.
         let pos = parse_sfen(DROP_HEAVY).unwrap();
-        let own_king_persp = from_persp(king_square(&pos, Color::Black), Color::Black);
+        let own_king_persp = own_king_from_persp(&pos, Color::Black);
         let mirror = needs_mirror(own_king_persp);
         let sq_k_code = mirror_if_needed(own_king_persp, mirror).index() as usize;
         let base = (E_KING * sq_k_code) as FeatureIndex;
@@ -881,8 +892,8 @@ mod tests {
         let pos = parse_sfen(sfen).unwrap();
         let mirrored = mirror_position(&pos);
         for persp in [Color::Black, Color::White] {
-            let m_pos = needs_mirror(from_persp(king_square(&pos, persp), persp));
-            let m_mir = needs_mirror(from_persp(king_square(&mirrored, persp), persp));
+            let m_pos = needs_mirror(own_king_from_persp(&pos, persp));
+            let m_mir = needs_mirror(own_king_from_persp(&mirrored, persp));
             assert_ne!(
                 m_pos, m_mir,
                 "perspective {persp:?}: mirror flag did not flip"
