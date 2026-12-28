@@ -1,4 +1,4 @@
-//! Dimensions, shared network types, and the loader error type for SFNN-1536.
+//! Shared network types and the loader error type.
 //!
 //! ## Layer naming
 //!
@@ -11,26 +11,10 @@ use std::fmt;
 
 use attic_storage::{ArenaLayout, ArenaSlice, LargePageArena, Section};
 
-pub const HIDDEN_SIZE: usize = 1_536;
-pub const NUM_FEATURES: usize = 73_305;
-pub const LAYER_STACKS: usize = 9;
-
-// fc_0 has 16 outputs: the 16th feeds only the post-fc_2 shortcut, while the
-// first 15 feed both activations.
-pub const HIDDEN1_DIMS: usize = 15;
-pub const HIDDEN2_DIMS: usize = 32;
-
-pub const FC_0_OUTPUT_DIMS: usize = HIDDEN1_DIMS + 1;
-pub const FC_0_INPUT_DIMS: usize = HIDDEN_SIZE;
-pub const FC_0_PADDED_INPUT_DIMS: usize = HIDDEN_SIZE;
-
-pub const FC_1_OUTPUT_DIMS: usize = HIDDEN2_DIMS;
-pub const FC_1_INPUT_DIMS: usize = HIDDEN1_DIMS * 2;
-pub const FC_1_PADDED_INPUT_DIMS: usize = 32;
-
-pub const FC_2_OUTPUT_DIMS: usize = 1;
-pub const FC_2_INPUT_DIMS: usize = HIDDEN2_DIMS;
-pub const FC_2_PADDED_INPUT_DIMS: usize = 32;
+use crate::arch::{
+    FC_0_OUTPUT_DIMS, FC_0_PADDED_INPUT_DIMS, FC_1_OUTPUT_DIMS, FC_1_PADDED_INPUT_DIMS,
+    FC_2_OUTPUT_DIMS, FC_2_PADDED_INPUT_DIMS, HIDDEN_SIZE, LAYER_STACKS, NUM_FEATURES,
+};
 
 #[derive(Clone, Debug)]
 pub struct NetHeader {
@@ -55,7 +39,7 @@ pub struct NetDims {
 }
 
 impl NetDims {
-    /// The shipped SFNN-1536 dimensions.
+    /// The dimensions of the compiled architecture.
     pub const STANDARD: NetDims = NetDims {
         hidden_size: HIDDEN_SIZE,
         num_features: NUM_FEATURES,
@@ -145,7 +129,7 @@ impl NetworkStack {
 
 /// A loaded SFNN network.
 ///
-/// Every parameter array — `ft_biases`, the ~215 MiB `ft_weights`, and all nine
+/// Every parameter array — `ft_biases`, `ft_weights` (hundreds of MiB), and all
 /// stacks' FC weights and biases — lives in **one** large-page allocation, as
 /// the reference's long-lived network copy does. The loader decodes the file
 /// straight into this allocation, so there is no intermediate network buffer;
@@ -223,7 +207,7 @@ pub struct NnueNetworkBuilder {
 }
 
 impl NnueNetworkBuilder {
-    /// A zeroed builder for the shipped SFNN-1536 dimensions.
+    /// A zeroed builder for the compiled architecture's dimensions.
     pub fn new(header: NetHeader, sha256: [u8; 32]) -> Self {
         Self::with_dims(header, sha256, &NetDims::STANDARD)
     }
@@ -471,42 +455,6 @@ mod tests {
         assert_eq!(copy.allocation_disclosure().0, 1);
         // The arrays must be non-trivial and the type sizes as assumed.
         assert_eq!(size_of::<i16>(), 2);
-    }
-
-    #[test]
-    fn hidden_size_matches_sfnnwop1536() {
-        assert_eq!(HIDDEN_SIZE, 1536);
-    }
-
-    #[test]
-    fn num_features_matches_half_ka_hm() {
-        assert_eq!(NUM_FEATURES, 5 * 9 * 1629);
-    }
-
-    #[test]
-    fn layer_stacks_is_nine() {
-        assert_eq!(LAYER_STACKS, 9);
-    }
-
-    #[test]
-    fn fc_0_shapes_match_spec() {
-        assert_eq!(FC_0_OUTPUT_DIMS, 16);
-        assert_eq!(FC_0_INPUT_DIMS, 1536);
-        assert_eq!(FC_0_PADDED_INPUT_DIMS, 1536);
-    }
-
-    #[test]
-    fn fc_1_shapes_match_spec() {
-        assert_eq!(FC_1_OUTPUT_DIMS, 32);
-        assert_eq!(FC_1_INPUT_DIMS, 30);
-        assert_eq!(FC_1_PADDED_INPUT_DIMS, 32);
-    }
-
-    #[test]
-    fn fc_2_shapes_match_spec() {
-        assert_eq!(FC_2_OUTPUT_DIMS, 1);
-        assert_eq!(FC_2_INPUT_DIMS, 32);
-        assert_eq!(FC_2_PADDED_INPUT_DIMS, 32);
     }
 
     #[test]

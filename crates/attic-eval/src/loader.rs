@@ -1,5 +1,5 @@
-//! SFNN-1536 network-file (`nn.bin`) parsing and validation, ported from the
-//! reference engine.
+//! Network-file (`nn.bin`) parsing and validation against the compiled
+//! architecture, ported from the reference engine.
 //!
 //! Which failures are fatal follows the reference exactly:
 //!
@@ -17,26 +17,23 @@
 
 use std::path::Path;
 
+use crate::arch::{ARCH_STRING, FT_HASH, NET_HASH, NNUE_HASH_VALUE};
 use crate::types::{NetDims, NetHeader, NnueError, NnueNetwork, NnueNetworkBuilder};
 
 const NNUE_VERSION: u32 = 0x7AF3_2F16;
-const NNUE_HASH_VALUE: u32 = 0x3C20_3B32;
-const FT_HASH: u32 = 0x5F13_4AB8;
-const NET_HASH: u32 = 0x6333_718A;
-const ARCH_STRING: &str = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm(Friend)[73305->1536x2],Network=AffineTransform[1<-32](ClippedReLU[32](AffineTransform[32<-15](ClippedReLU[15](AffineTransform[15<-3072](InputSlice[3072(0:3072)]))))){LayerStack=9}";
 const LEB128_MAGIC: &[u8; 17] = b"COMPRESSED_LEB128";
 
 /// Warning body for a feature-transformer or layer-stack hash mismatch,
 /// mirroring the reference's wording down to the spacing.
 const SECTION_HASH_WARNING: &str = "Warning : nn.bin hash mismatch.";
 
-/// Reads and validates the SFNN-1536 network file at `path`, discarding any
+/// Reads and validates the network file at `path`, discarding any
 /// non-fatal warnings. Use [`load_network_with_warnings`] to surface them.
 pub fn load_network(path: &Path) -> Result<NnueNetwork, NnueError> {
     load_network_with_warnings(path).map(|(net, _warnings)| net)
 }
 
-/// Reads and validates the SFNN-1536 network file at `path`, returning it with
+/// Reads and validates the network file at `path`, returning it with
 /// any non-fatal warning bodies; an empty vector means a clean load.
 pub fn load_network_with_warnings(path: &Path) -> Result<(NnueNetwork, Vec<String>), NnueError> {
     let bytes = std::fs::read(path).map_err(|e| NnueError::Io {

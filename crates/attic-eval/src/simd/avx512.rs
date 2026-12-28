@@ -12,11 +12,15 @@ use std::arch::x86_64::{
     __m512i, _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16,
 };
 
+use crate::arch::HIDDEN_SIZE;
 use crate::features::FeatureIndex;
-use crate::types::HIDDEN_SIZE;
 
-const NUM_CHUNKS: usize = HIDDEN_SIZE / 32;
+const NUM_CHUNKS: usize = HIDDEN_SIZE / LANES;
 const LANES: usize = 32;
+
+// The kernels process whole registers only: a width that leaves a remainder
+// would have its tail lanes skipped.
+const _: () = assert!(HIDDEN_SIZE.is_multiple_of(LANES));
 
 /// # Safety
 /// The running CPU must support `avx512f` and `avx512bw`. `out` and every

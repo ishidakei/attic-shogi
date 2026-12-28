@@ -4,8 +4,8 @@
 //! The wrapping arithmetic matches upstream NNUE semantics: `i16` overflow is
 //! allowed because the downstream clipped output transform saturates.
 
+use crate::arch::HIDDEN_SIZE;
 use crate::features::FeatureIndex;
-use crate::types::HIDDEN_SIZE;
 
 pub fn add_features(out: &mut [i16], weights: &[i16], indices: &[FeatureIndex]) {
     debug_assert_eq!(out.len(), HIDDEN_SIZE);

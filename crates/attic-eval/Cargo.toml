@@ -16,9 +16,14 @@ attic-storage = { path = "../attic-storage" }
 # every path dependency on `attic-state` has to opt out of default features and
 # re-export the switch, or `--no-default-features` on one member would be
 # silently overridden by another.
+#
+# An `sfnn-*` feature selects the network architecture and is named after the
+# reference engine's edition. The build script rejects a build with none or
+# with more than one.
 [features]
-default = ["quick-draw"]
+default = ["quick-draw", "sfnn-halfkahm2-1536-15-32-k3k3"]
 quick-draw = ["attic-state/quick-draw"]
+sfnn-halfkahm2-1536-15-32-k3k3 = []
 
 [dev-dependencies]
 proptest = "~1.11"

@@ -22,11 +22,13 @@ attic-state = { path = "../attic-state", default-features = false }
 # allocator, so this is a performance divergence with no semantic effect.
 mimalloc = "0.1"
 
-# Pass-through only; see `attic-state/Cargo.toml`. This crate builds the shipped
-# binary, so its default is what a release gets.
+# Pass-through only; see `attic-state/Cargo.toml`, and `attic-eval/Cargo.toml`
+# for the `sfnn-*` features. This crate builds the shipped binary, so its
+# default is what a release gets.
 [features]
-default = ["quick-draw"]
+default = ["quick-draw", "sfnn-halfkahm2-1536-15-32-k3k3"]
 quick-draw = ["attic-protocol/quick-draw", "attic-state/quick-draw"]
+sfnn-halfkahm2-1536-15-32-k3k3 = ["attic-protocol/sfnn-halfkahm2-1536-15-32-k3k3"]
 
 [dev-dependencies]
 serde = { version = "~1.0", features = ["derive"] }

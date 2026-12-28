@@ -28,12 +28,13 @@
 use attic_state::{Color, Move, Position};
 
 use crate::aligned::{self, Align64Alloc};
+use crate::arch::{FC_0_INPUT_DIMS, HIDDEN_SIZE};
 use crate::features::{
     FeatureIndex, MoveDelta, active_features, changed_indices, requires_full_refresh,
 };
 use crate::finny::FinnyCache;
 use crate::simd::{post_ft_kernel, transformer_kernel};
-use crate::types::{FC_0_INPUT_DIMS, HIDDEN_SIZE, NnueNetwork};
+use crate::types::NnueNetwork;
 
 /// Width of the byte buffer the output transform fills: one lane per fc_0
 /// input.

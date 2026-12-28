@@ -15,10 +15,12 @@ attic-search = { path = "../attic-search", default-features = false }
 attic-state = { path = "../attic-state", default-features = false }
 attic-storage = { path = "../attic-storage" }
 
-# Pass-through only; see `attic-state/Cargo.toml`.
+# Pass-through only; see `attic-state/Cargo.toml`, and `attic-eval/Cargo.toml`
+# for the `sfnn-*` features.
 [features]
-default = ["quick-draw"]
+default = ["quick-draw", "sfnn-halfkahm2-1536-15-32-k3k3"]
 quick-draw = ["attic-search/quick-draw", "attic-state/quick-draw"]
+sfnn-halfkahm2-1536-15-32-k3k3 = ["attic-search/sfnn-halfkahm2-1536-15-32-k3k3"]
 
 [dev-dependencies]
 serde = { version = "~1.0", features = ["derive"] }

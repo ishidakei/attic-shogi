@@ -16,16 +16,23 @@ use std::arch::x86_64::{
     _mm512_slli_epi16, _mm512_srai_epi32, _mm512_srai_epi64, _mm512_zextsi256_si512,
 };
 
-use crate::simd::scalar_post_ft;
-use crate::types::{
+use crate::arch::{
     FC_0_INPUT_DIMS, FC_0_OUTPUT_DIMS, FC_0_PADDED_INPUT_DIMS, FC_1_OUTPUT_DIMS,
     FC_1_PADDED_INPUT_DIMS, FC_2_OUTPUT_DIMS, FC_2_PADDED_INPUT_DIMS, HIDDEN_SIZE, HIDDEN1_DIMS,
+    shortcut_output,
 };
+use crate::simd::scalar_post_ft;
 
 const VNNI_LANES: usize = 64;
 const I32_LANES_PER_M512: usize = 16;
 const I16_LANES_PER_M512: usize = 32;
 const EWM_HALF: usize = HIDDEN_SIZE / 2;
+
+// The kernels process whole registers only: a width that leaves a remainder
+// would have its tail lanes skipped.
+const _: () = assert!(EWM_HALF.is_multiple_of(I16_LANES_PER_M512));
+const _: () = assert!(FC_0_INPUT_DIMS.is_multiple_of(VNNI_LANES));
+const _: () = assert!(FC_1_OUTPUT_DIMS.is_multiple_of(I32_LANES_PER_M512));
 
 // The scalar constants as `u32`: the AVX-512 shift intrinsics take an IMM8.
 const WEIGHT_SCALE_BITS: u32 = 6;
@@ -88,8 +95,8 @@ pub unsafe fn sqr_clipped_relu(input: &[i32], output: &mut [u8]) {
 ///
 /// # Safety
 /// The running CPU must support `avx512f`, `avx512bw`, and `avx512vnni`. The
-/// bias/weight slices must have the SFNN-1536 layer-stack shapes (checked by the
-/// `debug_assert`s below).
+/// bias/weight slices must have the compiled architecture's layer-stack shapes
+/// (checked by the `debug_assert`s below).
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 pub unsafe fn fused_fc_chain(
     transformed: &[u8; FC_0_INPUT_DIMS],
@@ -130,14 +137,12 @@ pub unsafe fn fused_fc_chain(
         );
     }
 
-    // Only the first HIDDEN1_DIMS lanes feed activations; the next is the
-    // shortcut.
     let mut ac_0 = [0u8; HIDDEN1_DIMS];
     let mut ac_sqr_0 = [0u8; HIDDEN1_DIMS];
     scalar_post_ft::clipped_relu(&fc_0_out[..HIDDEN1_DIMS], &mut ac_0);
     scalar_post_ft::sqr_clipped_relu(&fc_0_out[..HIDDEN1_DIMS], &mut ac_sqr_0);
 
-    // The two-lane pad keeps the VNNI padding lanes safe.
+    // The zero pad keeps the VNNI padding lanes safe.
     let mut fc_1_in = [0u8; FC_1_PADDED_INPUT_DIMS];
     fc_1_in[..HIDDEN1_DIMS].copy_from_slice(&ac_sqr_0);
     fc_1_in[HIDDEN1_DIMS..2 * HIDDEN1_DIMS].copy_from_slice(&ac_0);
@@ -155,7 +160,7 @@ pub unsafe fn fused_fc_chain(
     // SAFETY: the target_feature gate ensures F+BW+VNNI, and `ac_1.len() == 32`.
     unsafe { affine_padded32_avx512_vnni(&mut fc_2_out, fc_2_biases, fc_2_weights, &ac_1) };
 
-    fc_2_out[0].wrapping_add(fc_0_out[HIDDEN1_DIMS])
+    fc_2_out[0].wrapping_add(shortcut_output(&fc_0_out))
 }
 
 #[target_feature(enable = "avx512f,avx512bw")]
@@ -299,10 +304,8 @@ unsafe fn affine_padded32_avx512_vnni(
 mod tests {
     use super::*;
     use crate::aligned;
-    use crate::types::{
-        FC_1_INPUT_DIMS, FC_2_INPUT_DIMS, LAYER_STACKS, NetDims, NetHeader, NetworkStack,
-        NnueNetwork, NnueNetworkBuilder,
-    };
+    use crate::arch::{FC_1_INPUT_DIMS, FC_2_INPUT_DIMS, LAYER_STACKS};
+    use crate::types::{NetDims, NetHeader, NetworkStack, NnueNetwork, NnueNetworkBuilder};
 
     /// A single-stack network whose lone stack the caller fills through `fill`.
     /// Returned by value, so that its arena outlives the borrowed stack.

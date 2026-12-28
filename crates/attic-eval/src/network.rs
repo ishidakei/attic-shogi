@@ -1,6 +1,7 @@
-//! Layer-stack forward pass, bucket selection, and the public `evaluate` entry
-//! point, ported from the reference engine. The accumulator lives in
-//! [`crate::transformer`], the kernels in [`crate::simd`].
+//! Layer-stack forward pass and the public `evaluate` entry point, ported from
+//! the reference engine. The accumulator lives in [`crate::transformer`], the
+//! kernels in [`crate::simd`], the layer widths and the bucket selection in
+//! [`crate::arch`].
 //!
 //! ## Layer naming
 //!
@@ -11,23 +12,24 @@
 //!
 //! ## Forward pass
 //!
-//! L1 is a sparse-input affine with 16 outputs. The first 15 feed two
-//! activations, whose results concatenate `[sqr(15) | relu(15)]` into L2's
-//! input; L2 (→ 32) is followed by a clipped ReLU, then L3 (→ 1). The 16th L1
-//! output is raw, pre-ReLU, and is added to L3's output as the shortcut term.
-//! The result is divided by the live [`fv_scale`] to produce the score.
+//! L1 is a sparse-input affine. Its first `HIDDEN1_DIMS` outputs feed two
+//! activations, whose results concatenate `[sqr | relu]` into L2's input; L2 is
+//! followed by a clipped ReLU, then L3 (→ 1). In an architecture with the
+//! shortcut, L1 has one more output, which is raw, pre-ReLU, and is added to
+//! L3's output. The result is divided by the live [`fv_scale`] to produce the score.
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use attic_state::{Color, Position, Square};
+use attic_state::Position;
 
-use crate::simd::post_ft_kernel;
-use crate::transformer::{Accumulator, FT_OUTPUT_DIMS};
-use crate::types::{
+use crate::arch::{
     FC_0_INPUT_DIMS, FC_0_OUTPUT_DIMS, FC_0_PADDED_INPUT_DIMS, FC_1_INPUT_DIMS, FC_1_OUTPUT_DIMS,
     FC_1_PADDED_INPUT_DIMS, FC_2_INPUT_DIMS, FC_2_OUTPUT_DIMS, FC_2_PADDED_INPUT_DIMS,
-    HIDDEN1_DIMS, LAYER_STACKS, NetworkStack, NnueNetwork,
+    HIDDEN1_DIMS, layer_stack_index, shortcut_output,
 };
+use crate::simd::post_ft_kernel;
+use crate::transformer::{Accumulator, FT_OUTPUT_DIMS};
+use crate::types::{NetworkStack, NnueNetwork};
 
 /// The reference default fixed-point scale, and the USI option's default.
 pub const FV_SCALE_DEFAULT: i32 = 16;
@@ -44,40 +46,6 @@ pub fn fv_scale() -> i32 {
 /// Set the live fixed-point scale. The next [`evaluate`] divides by it.
 pub fn set_fv_scale(scale: i32) {
     FV_SCALE.store(scale, Ordering::Relaxed);
-}
-
-/// `k*ToIndex` tables from `stack_index_for_nnue`: the own-king rank contributes
-/// the coarse third `{0,3,6}`, the enemy-king rank the fine third `{0,1,2}`.
-const F_RANK_TO_INDEX: [usize; 9] = [0, 0, 0, 3, 3, 3, 6, 6, 6];
-const E_RANK_TO_INDEX: [usize; 9] = [0, 0, 0, 1, 1, 1, 2, 2, 2];
-
-/// Select the layer-stack (bucket) index for `pos`.
-///
-/// `stack_index_for_nnue`: the own-king rank is taken in the side-to-move's
-/// forward frame and the enemy-king rank in the opposite one, then combined
-/// through the `k*ToIndex` tables and clamped to `[0, LAYER_STACKS)`.
-///
-/// A missing king counts as standing on Black's rank 0 before the flip, for
-/// either colour, as in YaneuraOu.
-pub fn layer_stack_index(pos: &Position) -> usize {
-    let stm = pos.side_to_move();
-    let king_rank = |color: Color| pos.king_square(color).map_or(0, Square::rank);
-    let f_king_rank = king_rank(stm);
-    let e_king_rank = king_rank(stm.flip());
-
-    // White flips ranks, so that both colours reason in an own-side-forward
-    // frame.
-    let flip = |rank: u8| (Square::RANKS - 1 - rank) as usize;
-    let f_rank = match stm {
-        Color::Black => f_king_rank as usize,
-        Color::White => flip(f_king_rank),
-    };
-    let e_rank = match stm {
-        Color::Black => flip(e_king_rank),
-        Color::White => e_king_rank as usize,
-    };
-
-    (F_RANK_TO_INDEX[f_rank] + E_RANK_TO_INDEX[e_rank]).min(LAYER_STACKS - 1)
 }
 
 /// Static NNUE evaluation of `pos`, from the side-to-move perspective and
@@ -167,14 +135,12 @@ fn per_layer_flow_unfused(transformed: &[u8; FC_0_INPUT_DIMS], stack: &NetworkSt
         FC_0_PADDED_INPUT_DIMS,
     );
 
-    // The first HIDDEN1_DIMS outputs feed both activations; the next is reserved
-    // for the post-fc_2 shortcut.
     let mut ac_0 = [0u8; HIDDEN1_DIMS];
     post_ft_kernel::clipped_relu(&fc_0_out[..HIDDEN1_DIMS], &mut ac_0);
     let mut ac_sqr_0 = [0u8; HIDDEN1_DIMS];
     post_ft_kernel::sqr_clipped_relu(&fc_0_out[..HIDDEN1_DIMS], &mut ac_sqr_0);
 
-    // fc_1 input layout: [SqrClippedReLU(15) | ClippedReLU(15) | 0_pad(2)].
+    // fc_1 input layout: [SqrClippedReLU | ClippedReLU | 0_pad].
     let mut fc_1_in = [0u8; FC_1_PADDED_INPUT_DIMS];
     fc_1_in[..HIDDEN1_DIMS].copy_from_slice(&ac_sqr_0);
     fc_1_in[HIDDEN1_DIMS..2 * HIDDEN1_DIMS].copy_from_slice(&ac_0);
@@ -202,8 +168,7 @@ fn per_layer_flow_unfused(transformed: &[u8; FC_0_INPUT_DIMS], stack: &NetworkSt
         FC_2_PADDED_INPUT_DIMS,
     );
 
-    // The shortcut output is raw, pre-ReLU, and can be negative.
-    fc_2_out[0].wrapping_add(fc_0_out[HIDDEN1_DIMS])
+    fc_2_out[0].wrapping_add(shortcut_output(&fc_0_out))
 }
 
 #[cfg(test)]
@@ -355,106 +320,6 @@ mod tests {
         for sfen in ["8K/9/9/9/9/9/9/9/8k b - 1", "8K/9/9/9/9/9/9/9/8k w - 1"] {
             let pos = parse_sfen(sfen).unwrap();
             assert_eq!(evaluate(&net, &pos), 0, "sfen `{sfen}`");
-        }
-    }
-
-    /// An SFEN-parsing oracle for the bucket index, sharing no code with
-    /// [`layer_stack_index`].
-    fn oracle_bucket(sfen: &str) -> usize {
-        let mut parts = sfen.split_whitespace();
-        let board = parts.next().unwrap();
-        let stm = parts.next().unwrap();
-
-        let mut bk = None;
-        let mut wk = None;
-        for (rank_idx, rank_str) in board.split('/').enumerate() {
-            let mut chars = rank_str.chars().peekable();
-            while let Some(c) = chars.next() {
-                match c {
-                    '1'..='9' => {}
-                    '+' => {
-                        let _ = chars.next();
-                    }
-                    'K' => bk = Some(rank_idx),
-                    'k' => wk = Some(rank_idx),
-                    _ => {}
-                }
-            }
-        }
-        let bk = bk.unwrap();
-        let wk = wk.unwrap();
-        let (f_rank, e_rank) = match stm {
-            "b" => (bk, 8 - wk),
-            "w" => (8 - wk, bk),
-            _ => unreachable!(),
-        };
-        (F_RANK_TO_INDEX[f_rank] + E_RANK_TO_INDEX[e_rank]).min(LAYER_STACKS - 1)
-    }
-
-    const BUCKET_FIXTURES: &[(usize, &str)] = &[
-        (0, "8K/9/9/9/9/9/9/9/8k b - 1"),
-        (1, "8K/9/9/9/9/8k/9/9/9 b - 1"),
-        (2, "8K/9/k8/9/9/9/9/9/9 b - 1"),
-        (3, "9/9/9/8K/9/9/9/9/8k b - 1"),
-        (4, "9/9/9/8K/9/8k/9/9/9 b - 1"),
-        (5, "9/9/k8/8K/9/9/9/9/9 b - 1"),
-        (6, "9/9/9/9/9/9/8K/9/8k b - 1"),
-        (7, "9/9/9/9/9/k8/8K/9/9 b - 1"),
-        (8, "9/9/8k/9/9/9/8K/9/9 b - 1"),
-    ];
-
-    #[test]
-    fn layer_stack_index_matches_oracle_on_each_bucket() {
-        for (expected, sfen) in BUCKET_FIXTURES {
-            let oracle = oracle_bucket(sfen);
-            assert_eq!(oracle, *expected, "oracle disagrees on `{sfen}`");
-            let pos = parse_sfen(sfen).unwrap();
-            assert_eq!(
-                layer_stack_index(&pos),
-                *expected,
-                "layer_stack_index mismatch on `{sfen}`"
-            );
-        }
-    }
-
-    #[test]
-    fn layer_stack_index_white_to_move_mirrors_ranks() {
-        let sfen = "8k/9/9/9/9/9/9/9/8K w - 1";
-        assert_eq!(oracle_bucket(sfen), 8);
-        assert_eq!(layer_stack_index(&parse_sfen(sfen).unwrap()), 8);
-    }
-
-    #[test]
-    fn layer_stack_index_startpos_is_eight() {
-        let startpos = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-        assert_eq!(oracle_bucket(startpos), 8);
-        assert_eq!(layer_stack_index(&parse_sfen(startpos).unwrap()), 8);
-    }
-
-    #[test]
-    fn layer_stack_index_reads_a_missing_king_as_rank_zero() {
-        // The kings present stand on their own back ranks, own third 6 and
-        // enemy third 2. Rank 0 is the far third for a missing Black king and
-        // the back rank for a missing White one.
-        for (sfen, want) in [
-            ("4k4/9/9/9/9/9/9/9/9 b - 1", 2),
-            ("4k4/9/9/9/9/9/9/9/9 w - 1", 6),
-            ("9/9/9/9/9/9/9/9/4K4 b - 1", 8),
-            ("9/9/9/9/9/9/9/9/4K4 w - 1", 8),
-        ] {
-            assert_eq!(
-                layer_stack_index(&parse_sfen(sfen).unwrap()),
-                want,
-                "{sfen}"
-            );
-        }
-    }
-
-    #[test]
-    fn layer_stack_index_is_always_in_range() {
-        for (_, sfen) in BUCKET_FIXTURES {
-            let got = layer_stack_index(&parse_sfen(sfen).unwrap());
-            assert!(got < LAYER_STACKS);
         }
     }
 }

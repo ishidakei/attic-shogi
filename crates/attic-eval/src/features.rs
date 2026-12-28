@@ -16,7 +16,7 @@
 
 use attic_state::{Color, Move, Piece, PieceKind, Position, Square};
 
-use crate::types::NUM_FEATURES;
+use crate::arch::{MAX_ACTIVE_FEATURES, NUM_FEATURES};
 
 /// A single active input-feature index into the `HalfKA_hm2` feature space.
 pub type FeatureIndex = u32;
@@ -75,13 +75,13 @@ const E_KING: usize = FE_END + SQ_NB;
 /// Number of distinct mirrored king squares (files 1–5 × 9 ranks).
 const SQ_K_COUNT: usize = 5 * 9;
 
-/// Total `HalfKA_hm2` feature dimension, kept equal to
-/// [`crate::types::NUM_FEATURES`].
+/// Total `HalfKA_hm2` feature dimension.
 pub const FEATURE_DIMENSION: usize = SQ_K_COUNT * E_KING;
 
-/// Maximum number of simultaneously active features (`PIECE_NUMBER_NB`). Every
-/// legal shogi position has exactly 40 pieces across board and hands.
-pub const MAX_ACTIVE_FEATURES: usize = 40;
+const _: () = assert!(
+    FEATURE_DIMENSION == NUM_FEATURES,
+    "the selected architecture does not use the HalfKA_hm2 feature set"
+);
 
 /// The seven piece kinds that can sit in a hand, in `BonaPiece` plane order.
 const HAND_KINDS: [PieceKind; 7] = [

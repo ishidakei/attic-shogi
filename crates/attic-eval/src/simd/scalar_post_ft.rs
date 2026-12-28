@@ -6,7 +6,7 @@
 //! the side-to-move reordering itself, so the output transform is factored here
 //! as a per-perspective helper the caller invokes twice.
 
-use crate::types::HIDDEN_SIZE;
+use crate::arch::HIDDEN_SIZE;
 
 /// Right-shift applied to the affine output before the clipped ReLU
 /// (`kWeightScaleBits`).

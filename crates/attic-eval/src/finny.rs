@@ -41,11 +41,10 @@ use attic_state::{Color, Position, Square};
 use attic_storage::large_page::zeroed_box;
 use attic_storage::{LargePageAlloc, Zeroable};
 
-use crate::features::{
-    DiffScratch, FeatureIndex, MAX_ACTIVE_FEATURES, active_features_into, changed_indices_into,
-};
+use crate::arch::{HIDDEN_SIZE, MAX_ACTIVE_FEATURES};
+use crate::features::{DiffScratch, FeatureIndex, active_features_into, changed_indices_into};
 use crate::transformer::{apply_diff, refresh_perspective};
-use crate::types::{HIDDEN_SIZE, NnueNetwork};
+use crate::types::NnueNetwork;
 
 /// One cached refreshed half: the accumulation and the active-feature list it
 /// was built from.

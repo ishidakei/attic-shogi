@@ -17,9 +17,11 @@ attic-storage = { path = "../attic-storage" }
 
 # Pass-through only; see `attic-state/Cargo.toml`. The search's own repetition
 # handling is the `RepetitionState`-to-score mapping, identical either way.
+# For the `sfnn-*` features, see `attic-eval/Cargo.toml`.
 [features]
-default = ["quick-draw"]
+default = ["quick-draw", "sfnn-halfkahm2-1536-15-32-k3k3"]
 quick-draw = ["attic-state/quick-draw", "attic-eval/quick-draw"]
+sfnn-halfkahm2-1536-15-32-k3k3 = ["attic-eval/sfnn-halfkahm2-1536-15-32-k3k3"]
 
 [dev-dependencies]
 serde = { version = "~1.0", features = ["derive"] }
